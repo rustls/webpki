@@ -625,6 +625,85 @@ fn ee_revoked_topbit_serial() {
     );
 }
 
+// An issuing distribution point can name more than one URI.
+//
+// Load a CRL with two URIs in its fullName using both the borrowed and owned parsers.
+#[test]
+fn parse_idp_uri_full_names() {
+    let chain = CertChain::no_key_usages("idp_full_names");
+    let crl = chain.int_a.generate_crl(
+        chain.ee_serial.clone(),
+        Some(CrlIssuingDistributionPoint {
+            distribution_point: CrlDistributionPoint {
+                uris: VALID_CRL_DP_URIS.iter().map(|s| s.to_string()).collect(),
+            },
+            scope: None,
+        }),
+        None,
+    );
+    assert!(BorrowedCertRevocationList::from_der(&crl).is_ok());
+    #[cfg(feature = "alloc")]
+    assert!(OwnedCertRevocationList::from_der(&crl).is_ok());
+}
+
+// Loading a CRL must decode every name in its issuing distribution point.
+//
+// Place truncated and unsupported names before and after a URI. Both parsers must report the
+// malformed or unsupported name regardless of its position.
+#[test]
+fn parse_idp_invalid_full_names() {
+    let chain = CertChain::no_key_usages("idp_full_names");
+    let uri: &[u8] = &der_tlv(Tag::Uri, b"http://a/crl");
+    let dns: &[u8] = &der_tlv(Tag::DnsName, b"example.com");
+    let directory: &[u8] = &build_directory_name("example.com");
+    // The URI claims more bytes than remain in any of the full names below.
+    let truncated: &[u8] = &[Tag::Uri as u8, 127];
+    let malformed = Some(webpki::Error::MalformedExtensions);
+    let unsupported = Some(webpki::Error::UnsupportedCrlIssuingDistributionPoint);
+
+    for (case, names, expected) in [
+        ("truncated then URI", &[truncated, uri][..], &malformed),
+        ("URI then truncated", &[uri, truncated], &malformed),
+        ("DNS only", &[dns][..], &unsupported),
+        ("DNS then URI", &[dns, uri], &unsupported),
+        ("URI then DNS", &[uri, dns], &unsupported),
+        ("directoryName then URI", &[directory, uri], &unsupported),
+        ("URI then directoryName", &[uri, directory], &unsupported),
+        ("DNS then truncated", &[dns, truncated], &malformed),
+    ] {
+        let crl = crl_with_idp_names(&chain, names);
+        assert_eq!(
+            &BorrowedCertRevocationList::from_der(&crl).err(),
+            expected,
+            "{case}"
+        );
+        #[cfg(feature = "alloc")]
+        assert_eq!(
+            &OwnedCertRevocationList::from_der(&crl).err(),
+            expected,
+            "{case}"
+        );
+    }
+}
+
+fn crl_with_idp_names(chain: &CertChain, names: &[&[u8]]) -> Vec<u8> {
+    // rcgen can only encode URI names. Reserve the same number of bytes with one URI
+    // and replace its DER for these parsing tests. CRL loading does not verify signatures.
+    let names = names.concat();
+    let placeholder = "x".repeat(names.len() - 2);
+    let encoded_uri = der_tlv(Tag::Uri, placeholder.as_bytes());
+    let mut crl = chain
+        .int_a
+        .generate_crl(chain.ee_serial.clone(), Some(idp(&placeholder)), None)
+        .to_vec();
+    let offset = crl
+        .windows(encoded_uri.len())
+        .position(|part| part == encoded_uri)
+        .unwrap();
+    crl[offset..offset + encoded_uri.len()].copy_from_slice(&names);
+    crl
+}
+
 // Chain with no CRL distribution points in certs, but CRL has an IDP.
 // CRL should still be considered relevant because certs have no DP.
 #[test]
@@ -1585,8 +1664,7 @@ fn check_ee_revocation(
 /// Build a DistributionPoint with a fullName containing a single URI general name.
 fn build_uri_dp(uri: &str) -> Vec<u8> {
     // uniformResourceIdentifier [6] IMPLICIT IA5String
-    let mut uri_name = Vec::new();
-    write_der_tlv(Tag::ContextPrimitive6, uri.as_bytes(), &mut uri_name);
+    let uri_name = der_tlv(Tag::Uri, uri.as_bytes());
     // fullName [0] IMPLICIT GeneralNames
     let mut full_name = Vec::new();
     write_der_tlv(Tag::ContextConstructed0, &uri_name, &mut full_name);
@@ -1600,8 +1678,7 @@ fn build_uri_dp(uri: &str) -> Vec<u8> {
 
 /// Build a DistributionPoint with a fullName URI and a reasons bit flag.
 fn build_reasons_dp(uri: &str) -> Vec<u8> {
-    let mut uri_name = Vec::new();
-    write_der_tlv(Tag::ContextPrimitive6, uri.as_bytes(), &mut uri_name);
+    let uri_name = der_tlv(Tag::Uri, uri.as_bytes());
     let mut full_name = Vec::new();
     write_der_tlv(Tag::ContextConstructed0, &uri_name, &mut full_name);
     let mut dp_content = Vec::new();
@@ -1617,50 +1694,34 @@ fn build_reasons_dp(uri: &str) -> Vec<u8> {
 
 /// Build a DistributionPoint with only a cRLIssuer (indirect CRL, no distributionPoint name).
 fn build_indirect_dp() -> Vec<u8> {
-    // directoryName [4] CONSTRUCTED { Name }
-    let mut attr = Vec::new();
-    write_der_tlv(
-        Tag::ObjectId,
-        oid_registry::OID_X509_COMMON_NAME.as_bytes(),
-        &mut attr,
-    ); // OID 2.5.4.3 (commonName)
-    write_der_tlv(Tag::Utf8String, b"indirect.example.com", &mut attr); // UTF8String
-    let mut attr_seq = Vec::new();
-    write_der_tlv(Tag::Sequence, &attr, &mut attr_seq); // SEQUENCE (AttributeTypeAndValue)
-    let mut attr_set = Vec::new();
-    write_der_tlv(Tag::Set, &attr_seq, &mut attr_set); // SET
-    let mut name = Vec::new();
-    write_der_tlv(Tag::Sequence, &attr_set, &mut name); // SEQUENCE (Name)
-    let mut dir_name = Vec::new();
-    write_der_tlv(Tag::ContextConstructed4, &name, &mut dir_name); // directoryName [4] CONSTRUCTED
+    let directory = build_directory_name("indirect.example.com");
     // cRLIssuer [2] IMPLICIT GeneralNames (replaces SEQUENCE tag)
-    let mut crl_issuer = Vec::new();
-    write_der_tlv(Tag::ContextConstructed2, &dir_name, &mut crl_issuer);
-    let mut result = Vec::new();
-    write_der_tlv(Tag::Sequence, &crl_issuer, &mut result);
-    result
+    let crl_issuer = der_tlv(Tag::ContextConstructed2, &directory);
+    der_tlv(Tag::Sequence, &crl_issuer)
 }
 
 /// Build a DistributionPoint with nameRelativeToCRLIssuer (no fullName).
 fn build_relative_name_dp() -> Vec<u8> {
-    let mut attr = Vec::new();
-    write_der_tlv(
-        Tag::ObjectId,
-        oid_registry::OID_X509_COMMON_NAME.as_bytes(),
-        &mut attr,
-    );
-    write_der_tlv(Tag::Utf8String, b"example.com", &mut attr);
-    let mut attr_seq = Vec::new();
-    write_der_tlv(Tag::Sequence, &attr, &mut attr_seq);
     // nameRelativeToCRLIssuer [1] IMPLICIT SET (replaces SET tag 0x31 with 0xA1)
-    let mut relative_name = Vec::new();
-    write_der_tlv(Tag::ContextConstructed1, &attr_seq, &mut relative_name);
+    let relative_name = der_tlv(
+        Tag::ContextConstructed1,
+        &common_name_attribute("example.com"),
+    );
     // distributionPoint [0] CONSTRUCTED
-    let mut dist_point = Vec::new();
-    write_der_tlv(Tag::ContextConstructed0, &relative_name, &mut dist_point);
-    let mut result = Vec::new();
-    write_der_tlv(Tag::Sequence, &dist_point, &mut result);
-    result
+    let dist_point = der_tlv(Tag::ContextConstructed0, &relative_name);
+    der_tlv(Tag::Sequence, &dist_point)
+}
+
+fn build_directory_name(common_name: &str) -> Vec<u8> {
+    let rdn = der_tlv(Tag::Set, &common_name_attribute(common_name));
+    let name = der_tlv(Tag::Sequence, &rdn);
+    der_tlv(Tag::DirectoryName, &name)
+}
+
+fn common_name_attribute(value: &str) -> Vec<u8> {
+    let mut attribute = der_tlv(Tag::ObjectId, oid_registry::OID_X509_COMMON_NAME.as_bytes());
+    write_der_tlv(Tag::Utf8String, value.as_bytes(), &mut attribute);
+    der_tlv(Tag::Sequence, &attribute)
 }
 
 /// Build a CRLDistributionPoints extension value (SEQUENCE OF DistributionPoint).
@@ -1687,6 +1748,12 @@ fn idp(uri: &str) -> CrlIssuingDistributionPoint {
     }
 }
 
+fn der_tlv(tag: Tag, value: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_der_tlv(tag, value, &mut buf);
+    buf
+}
+
 /// Encode a DER tag-length-value triple into `buf`.
 fn write_der_tlv(tag: Tag, value: &[u8], buf: &mut Vec<u8>) {
     buf.push(tag as u8);
@@ -1711,11 +1778,12 @@ enum Tag {
     Sequence = 0x30,
     Set = 0x31,
     ContextPrimitive1 = 0x80 | 1,
-    ContextPrimitive6 = 0x80 | 6,
+    DnsName = 0x80 | 2,
+    Uri = 0x80 | 6,
     ContextConstructed0 = 0x80 | 0x20,
     ContextConstructed1 = 0x80 | 0x20 | 1,
     ContextConstructed2 = 0x80 | 0x20 | 2,
-    ContextConstructed4 = 0x80 | 0x20 | 4,
+    DirectoryName = 0x80 | 0x20 | 4,
 }
 
 static RCGEN_SIGNATURE_ALG: &SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;

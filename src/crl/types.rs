@@ -227,6 +227,8 @@ impl OwnedCertRevocationList {
     ///   * CRLs missing the next update field.
     ///   * CRLs missing certificate revocation list extensions.
     ///   * Delta CRLs.
+    ///   * CRLs with an issuing distribution point whose full name is empty or contains a
+    ///     non-URI name.
     ///   * CRLs larger than (2^32)-1 bytes in size.
     ///
     /// See [BorrowedCertRevocationList::from_der] for more details.
@@ -280,6 +282,8 @@ impl<'a> BorrowedCertRevocationList<'a> {
     ///   * CRLs missing the next update field.
     ///   * CRLs missing certificate revocation list extensions.
     ///   * Delta CRLs.
+    ///   * CRLs with an issuing distribution point whose full name is empty or contains a
+    ///     non-URI name.
     ///   * CRLs larger than (2^32)-1 bytes in size.
     ///
     /// [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
@@ -384,6 +388,8 @@ impl<'a> FromDer<'a> for BorrowedCertRevocationList<'a> {
     ///   * CRLs missing the next update field.
     ///   * CRLs missing certificate revocation list extensions.
     ///   * Delta CRLs.
+    ///   * CRLs with an issuing distribution point whose full name is empty or contains a
+    ///     non-URI name.
     ///   * CRLs larger than (2^32)-1 bytes in size.
     ///
     /// [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
@@ -639,14 +645,27 @@ impl<'a> IssuingDistributionPoint<'a> {
             return Err(Error::UnsupportedRevocationReasonsPartitioning);
         }
 
-        // We require a distribution point, and it must be a full name.
-        use DistributionPointName::*;
-        match result.names() {
-            Ok(Some(FullName(_))) => Ok(result),
-            Ok(Some(NameRelativeToCrlIssuer)) | Ok(None) => {
-                Err(Error::UnsupportedCrlIssuingDistributionPoint)
+        let Some(DistributionPointName::FullName(names)) =
+            result.names().map_err(|_| Error::MalformedExtensions)?
+        else {
+            return Err(Error::UnsupportedCrlIssuingDistributionPoint);
+        };
+
+        let mut has_uri = false;
+        let mut has_non_uri = false;
+        for name in names {
+            match name {
+                Ok(GeneralName::UniformResourceIdentifier(_)) => has_uri = true,
+                // Finish decoding so a later malformed name still gets reported.
+                Ok(_) => has_non_uri = true,
+                Err(_) => return Err(Error::MalformedExtensions),
             }
-            Err(_) => Err(Error::MalformedExtensions),
+        }
+
+        match (has_uri, has_non_uri) {
+            (_, true) => Err(Error::UnsupportedCrlIssuingDistributionPoint),
+            (true, false) => Ok(result),
+            (false, false) => Err(Error::MalformedExtensions), // GeneralNames is SIZE (1..MAX).
         }
     }
 
