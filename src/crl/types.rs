@@ -70,8 +70,10 @@ impl CertRevocationList<'_> {
         }
     }
 
-    /// Try to find a revoked certificate in the CRL by DER encoded serial number. This
-    /// may yield an error if the CRL has malformed revoked certificates.
+    /// Try to find a revoked certificate in the CRL by DER encoded serial number.
+    ///
+    /// For a borrowed CRL, a malformed or unsupported entry yields an error even if an earlier
+    /// entry matches the serial number. Owned CRLs validate all entries during construction.
     pub fn find_serial(&self, serial: &[u8]) -> Result<Option<BorrowedRevokedCert<'_>>, Error> {
         match self {
             #[cfg(feature = "alloc")]
@@ -362,14 +364,15 @@ impl<'a> BorrowedCertRevocationList<'a> {
     }
 
     fn find_serial(&self, serial: &[u8]) -> Result<Option<BorrowedRevokedCert<'_>>, Error> {
+        let mut found = None;
         for revoked_cert_result in self {
             let revoked_cert = revoked_cert_result?;
-            if revoked_cert.serial_number.eq(serial) {
-                return Ok(Some(revoked_cert));
+            if found.is_none() && revoked_cert.serial_number == serial {
+                found = Some(revoked_cert);
             }
         }
 
-        Ok(None)
+        Ok(found)
     }
 }
 

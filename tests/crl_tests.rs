@@ -216,11 +216,16 @@ fn parse_entry_unknown_crit_ext_crl() {
         assert!(matches!(res, Err(Error::UnsupportedCriticalExtension)));
     }
 
-    // but should error when we try to find a revoked serial due to the entry with the unsupported
-    // critical ext.
+    // The unknown critical extension on serial 2 affects every lookup, including a match
+    // before that entry (1), a match after it (3), and an absent serial (4).
     let crl = CertRevocationList::from(borrowed_crl);
-    let res = crl.find_serial(REVOKED_SERIAL);
-    assert!(matches!(res, Err(Error::UnsupportedCriticalExtension)));
+    for serial in [1, 2, 3, 4] {
+        assert_eq!(
+            crl.find_serial(&[serial]).unwrap_err(),
+            Error::UnsupportedCriticalExtension,
+            "serial {serial}"
+        );
+    }
 }
 
 #[test]
