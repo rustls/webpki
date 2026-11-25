@@ -808,94 +808,44 @@ fn ee_dp_idp_match() {
     );
 }
 
-// Chain with indirect CRL distribution point in certs.
-// CRL is not indirect, so should not be considered relevant.
+// The certificate names an indirect CRL issuer alongside matching distribution point URIs.
 #[test]
 fn ee_indirect_dp_unknown_status() {
-    let ee = include_bytes!("client_auth_revocation/indirect_dp_chain.ee.der");
-    let intermediates = &[
-        include_bytes!("client_auth_revocation/indirect_dp_chain.int.a.ca.der").as_slice(),
-        include_bytes!("client_auth_revocation/indirect_dp_chain.int.b.ca.der").as_slice(),
-    ];
-    let ca = include_bytes!("client_auth_revocation/indirect_dp_chain.root.ca.der");
-
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(
-            include_bytes!("client_auth_revocation/ee_indirect_dp_unknown_status.crl.der")
-                .as_slice(),
-        )
-        .unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
-
-    assert_eq!(
-        check_cert(ee, intermediates, ca, Some(revocation)),
-        Err(webpki::Error::UnknownRevocationStatus)
-    );
+    assert_unknown_status_for_dp(include_bytes!("client_auth_revocation/indirect_dp.der"));
 }
 
-// Chain with reason-sharded CRL distribution point in certs.
-// CRL is not reason-sharded, so should not be considered relevant.
+// The certificate limits a matching distribution point to the keyCompromise reason.
 #[test]
 fn ee_reasons_dp_unknown_status() {
-    let ee = include_bytes!("client_auth_revocation/reasons_dp_chain.ee.der");
-    let intermediates = &[
-        include_bytes!("client_auth_revocation/reasons_dp_chain.int.a.ca.der").as_slice(),
-        include_bytes!("client_auth_revocation/reasons_dp_chain.int.b.ca.der").as_slice(),
-    ];
-    let ca = include_bytes!("client_auth_revocation/reasons_dp_chain.root.ca.der");
-
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(
-            include_bytes!("client_auth_revocation/ee_reasons_dp_unknown_status.crl.der")
-                .as_slice(),
-        )
-        .unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
-
-    assert_eq!(
-        check_cert(ee, intermediates, ca, Some(revocation)),
-        Err(webpki::Error::UnknownRevocationStatus)
-    );
+    assert_unknown_status_for_dp(include_bytes!("client_auth_revocation/reasons_dp.der"));
 }
 
-// Chain with relative-name CRL distribution point in certs (no full_name).
-// CRL has full_name IDP, so should not be considered relevant.
+// The certificate uses a relative name where the CRL uses a fullName.
 #[test]
 fn ee_nofullname_dp_unknown_status() {
-    let ee = include_bytes!("client_auth_revocation/nofullname_dp_chain.ee.der");
-    let intermediates = &[
-        include_bytes!("client_auth_revocation/nofullname_dp_chain.int.a.ca.der").as_slice(),
-        include_bytes!("client_auth_revocation/nofullname_dp_chain.int.b.ca.der").as_slice(),
-    ];
-    let ca = include_bytes!("client_auth_revocation/nofullname_dp_chain.root.ca.der");
+    assert_unknown_status_for_dp(include_bytes!("client_auth_revocation/nofullname_dp.der"));
+}
 
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(
-            include_bytes!("client_auth_revocation/ee_nofullname_dp_unknown_status.crl.der")
-                .as_slice(),
-        )
-        .unwrap(),
-    )];
+fn assert_unknown_status_for_dp(cert_dps: &[u8]) {
+    let chain = CertChain::no_key_usages("unknown_dp_status");
+    let (ee, ee_serial) = chain.generate_ee_with_custom_crl_dps(cert_dps.to_vec());
 
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
-
-    assert_eq!(
-        check_cert(ee, intermediates, ca, Some(revocation)),
-        Err(webpki::Error::UnknownRevocationStatus)
-    );
+    // An inapplicable CRL can't establish a clean or revoked status.
+    for revoked_serial in [SerialNumber::from(0xFFFF), ee_serial] {
+        let idp = CrlIssuingDistributionPoint {
+            distribution_point: CrlDistributionPoint {
+                uris: VALID_CERT_CRL_DP_URIS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            },
+            scope: None,
+        };
+        assert_eq!(
+            check_ee_revocation(&chain, &ee, revoked_serial, idp),
+            Err(webpki::Error::UnknownRevocationStatus)
+        );
+    }
 }
 
 // Chain with invalid CRL distribution point in certs (no full_name, no crl_issuer).
@@ -1182,7 +1132,7 @@ fn ee_revoked_multi_dp_second_matches() {
     );
 
     assert_eq!(
-        check_custom_ee_revoked(
+        check_ee_revocation(
             &chain,
             &chain.ee_cert,
             chain.ee_serial.clone(),
@@ -1204,7 +1154,7 @@ fn ee_revoked_reasons_dp_then_valid_dp() {
     let (ee_cert, ee_serial) = chain.generate_ee_with_custom_crl_dps(dp_der);
 
     assert_eq!(
-        check_custom_ee_revoked(&chain, &ee_cert, ee_serial, matching_idp()),
+        check_ee_revocation(&chain, &ee_cert, ee_serial, matching_idp()),
         Err(webpki::Error::CertRevoked)
     );
 }
@@ -1218,7 +1168,7 @@ fn ee_revoked_indirect_dp_then_valid_dp() {
     let (ee_cert, ee_serial) = chain.generate_ee_with_custom_crl_dps(dp_der);
 
     assert_eq!(
-        check_custom_ee_revoked(&chain, &ee_cert, ee_serial, matching_idp()),
+        check_ee_revocation(&chain, &ee_cert, ee_serial, matching_idp()),
         Err(webpki::Error::CertRevoked)
     );
 }
@@ -1232,7 +1182,7 @@ fn ee_revoked_nofullname_dp_then_valid_dp() {
     let (ee_cert, ee_serial) = chain.generate_ee_with_custom_crl_dps(dp_der);
 
     assert_eq!(
-        check_custom_ee_revoked(&chain, &ee_cert, ee_serial, matching_idp()),
+        check_ee_revocation(&chain, &ee_cert, ee_serial, matching_idp()),
         Err(webpki::Error::CertRevoked)
     );
 }
@@ -1610,13 +1560,13 @@ fn ee_revoked_dp_idp_match_later_uri() {
 }
 
 /// Helper to run a revocation check with a custom EE cert and CRL IDP.
-fn check_custom_ee_revoked(
+fn check_ee_revocation(
     chain: &CertChain,
     ee_cert: &Certificate,
-    ee_serial: SerialNumber,
+    revoked_serial: SerialNumber,
     idp: CrlIssuingDistributionPoint,
 ) -> Result<(), webpki::Error> {
-    let ee_crl = chain.int_a.generate_crl(ee_serial, Some(idp), None);
+    let ee_crl = chain.int_a.generate_crl(revoked_serial, Some(idp), None);
     let crls = &[&CertRevocationList::Borrowed(
         BorrowedCertRevocationList::from_der(&ee_crl).unwrap(),
     )];
