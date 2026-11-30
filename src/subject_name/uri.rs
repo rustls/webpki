@@ -41,7 +41,16 @@ fn host_of(uri: untrusted::Input<'_>) -> Option<untrusted::Input<'_>> {
     let uri = uri.as_slice_less_safe();
 
     // RFC 3986: URI = scheme ":" hier-part [ "?" query ] [ "#" fragment ].
-    let (_, rest) = split_once(uri, |&b| b == b':')?;
+    let (scheme, rest) = split_once(uri, |&b| b == b':')?;
+    // scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    let (first, scheme) = scheme.split_first()?;
+    if !first.is_ascii_alphabetic()
+        || !scheme
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return None;
+    }
 
     // An authority component is only present after a "//" following the scheme delimiter.
     let rest = rest.strip_prefix(b"//")?;
@@ -173,6 +182,13 @@ mod tests {
         assert_eq!(host(b"urn:example:animal"), None);
         assert_eq!(host(b"mailto:user@example.com"), None);
         assert_eq!(host(b"example.com"), None);
+    }
+
+    #[test]
+    fn invalid_scheme() {
+        assert_eq!(host(b"evil.com/x://example.com"), None);
+        assert_eq!(host(b"1http://example.com"), None);
+        assert_eq!(host(b"://example.com"), None);
     }
 
     #[test]

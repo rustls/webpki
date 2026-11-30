@@ -735,9 +735,10 @@ fn uri_san_matches_uri_excluded_subtree() {
 #[test]
 fn uri_san_without_fqdn_host_rejected() {
     for san in [
-        "urn:example:animal",      // no authority component
-        "https://127.0.0.1/p",     // IPv4 host
-        "https://[2001:db8::1]/p", // IPv6 host
+        "urn:example:animal",                 // no authority component
+        "https://127.0.0.1/p",                // IPv4 host
+        "https://[2001:db8::1]/p",            // IPv6 host
+        "evil.com/x://allowed.example.com/p", // invalid scheme
     ] {
         assert_eq!(
             check_uri_constraint(b"allowed.example.com", PERMITTED_SUBTREES_TAG, san),
