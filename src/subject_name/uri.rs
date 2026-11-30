@@ -245,11 +245,15 @@ mod tests {
     }
 
     fn uri_strategy() -> impl Strategy<Value = String> {
-        let scheme = prop::sample::select(
-            &[
-                "http", "https", "ws", "wss", "ftp", "coap", "git", "spiffe", "ldap",
-            ][..],
-        );
+        let scheme = prop_oneof![
+            prop::sample::select(
+                &[
+                    "http", "https", "ws", "wss", "ftp", "coap", "git", "spiffe", "ldap",
+                ][..],
+            )
+            .prop_map(String::from),
+            proptest::string::string_regex("[ -~]{0,8}").unwrap(),
+        ];
         let host = prop_oneof![
             4 => domain(),
             1 => reg_name(),
