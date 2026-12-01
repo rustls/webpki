@@ -927,35 +927,6 @@ fn assert_unknown_status_for_dp(cert_dps: &[u8]) {
     }
 }
 
-// Chain with invalid CRL distribution point in certs (no full_name, no crl_issuer).
-// Cannot match any CRL, so should result in unknown revocation status.
-#[test]
-fn ee_dp_invalid() {
-    let ee = include_bytes!("client_auth_revocation/invalid_dp_chain.ee.der");
-    let intermediates = &[
-        include_bytes!("client_auth_revocation/invalid_dp_chain.int.a.ca.der").as_slice(),
-        include_bytes!("client_auth_revocation/invalid_dp_chain.int.b.ca.der").as_slice(),
-    ];
-    let ca = include_bytes!("client_auth_revocation/invalid_dp_chain.root.ca.der");
-
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(
-            include_bytes!("client_auth_revocation/ee_dp_invalid.crl.der").as_slice(),
-        )
-        .unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
-
-    assert_eq!(
-        check_cert(ee, intermediates, ca, Some(revocation)),
-        Err(webpki::Error::UnknownRevocationStatus)
-    );
-}
-
 // Use an expired CRL but don't enforce expiration policy (default is to ignore).
 // Should be OK because we don't enforce expiration.
 #[test]
@@ -1277,6 +1248,37 @@ fn ee_empty_dps_rejected() {
         webpki::EndEntityCert::try_from(ee_cert.der()).err(),
         Some(webpki::Error::MalformedExtensions)
     );
+}
+
+// A valid distribution point cannot hide a malformed point later in the certificate.
+//
+// Follow a valid URI point with an empty point or with empty or truncated names in fullName or
+// cRLIssuer. Each certificate must fail to parse.
+#[test]
+fn ee_malformed_crl_distribution_points_rejected() {
+    let chain = CertChain::no_key_usages("malformed_dps");
+    let valid_dp = build_uri_dp("http://example.com/valid.crl");
+    let mut truncated_names = der_tlv(Tag::Uri, b"http://example.com/other.crl");
+    truncated_names.push(Tag::Uri as u8);
+
+    let full_name = |names: &[u8]| {
+        let name = der_tlv(Tag::ContextConstructed0, names);
+        der_tlv(Tag::ContextConstructed0, &name)
+    };
+    for point in [
+        vec![],
+        full_name(&[]),
+        full_name(&truncated_names),
+        der_tlv(Tag::ContextConstructed2, &[]),
+        der_tlv(Tag::ContextConstructed2, &truncated_names),
+    ] {
+        let dps = build_crl_dps_extension(&[valid_dp.clone(), der_tlv(Tag::Sequence, &point)]);
+        let (ee, _) = chain.generate_ee_with_custom_crl_dps(dps);
+        assert_eq!(
+            webpki::EndEntityCert::try_from(ee.der()).err(),
+            Some(webpki::Error::MalformedExtensions)
+        );
+    }
 }
 
 struct CertChain {
