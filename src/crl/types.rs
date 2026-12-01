@@ -145,22 +145,27 @@ impl CertRevocationList<'_> {
         .map_err(crl_signature_err)
     }
 
-    /// Checks `time` against the CRL `thisUpdate` and `nextUpdate` fields.
-    pub(crate) fn check_expiration(&self, time: UnixTime) -> Result<(), Error> {
-        let (this_update, next_update) = match self {
+    pub(crate) fn check_this_update(&self, time: UnixTime) -> Result<(), Error> {
+        let this_update = match self {
             #[cfg(feature = "alloc")]
-            CertRevocationList::Owned(crl) => (crl.this_update, crl.next_update),
-            CertRevocationList::Borrowed(crl) => (crl.this_update, crl.next_update),
+            CertRevocationList::Owned(crl) => crl.this_update,
+            CertRevocationList::Borrowed(crl) => crl.this_update,
         };
-
         if time < this_update {
             return Err(Error::CrlNotValidYet { time, this_update });
         }
+        Ok(())
+    }
 
+    pub(crate) fn check_expiration(&self, time: UnixTime) -> Result<(), Error> {
+        let next_update = match self {
+            #[cfg(feature = "alloc")]
+            CertRevocationList::Owned(crl) => crl.next_update,
+            CertRevocationList::Borrowed(crl) => crl.next_update,
+        };
         if time >= next_update {
             return Err(Error::CrlExpired { time, next_update });
         }
-
         Ok(())
     }
 
@@ -1399,12 +1404,12 @@ mod tests {
 
         let time = UnixTime::since_unix_epoch(Duration::from_secs(this_update.as_secs() - 1));
         assert_eq!(
-            crl.check_expiration(time),
+            crl.check_this_update(time),
             Err(Error::CrlNotValidYet { time, this_update })
         );
 
         // Exactly at thisUpdate is valid.
-        assert_eq!(crl.check_expiration(this_update), Ok(()));
+        assert_eq!(crl.check_this_update(this_update), Ok(()));
     }
 
     #[test]

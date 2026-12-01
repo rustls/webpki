@@ -958,37 +958,75 @@ fn expired_crl_ignore_expiration() {
     );
 }
 
+// A signed listing still establishes revocation after nextUpdate.
+//
+// Enforce expiration on the only CRL and check that the listed leaf yields CertRevoked.
 #[test]
 fn ee_revoked_expired_crl() {
     let chain = CertChain::no_key_usages("no_ku_chain");
-    // Use a next_update that's after this_update but before verification time
-    // to create an expired CRL. Verification time is 0x1FED_F00D.
-    let expired_next_update = 0x1FED_F00D - 1;
-    let ee_revoked_crl =
+    assert_eq!(
+        check_crl_validity(
+            &chain,
+            chain.ee_serial.clone(),
+            NOT_BEFORE_SECS,
+            0x1FED_F00D - 1
+        ),
+        Err(webpki::Error::CertRevoked)
+    );
+}
+
+// An expired CRL cannot establish a clean status under Enforce.
+//
+// Use a CRL that lists a different serial and check that the leaf yields CrlExpired.
+#[test]
+fn ee_not_revoked_expired_crl() {
+    let chain = CertChain::no_key_usages("no_ku_chain");
+    assert!(matches!(
+        check_crl_validity(
+            &chain,
+            SerialNumber::from(0xFFFF),
+            NOT_BEFORE_SECS,
+            0x1FED_F00D - 1
+        ),
+        Err(webpki::Error::CrlExpired { .. })
+    ));
+}
+
+#[test]
+fn ee_crl_not_valid_yet() {
+    let chain = CertChain::no_key_usages("no_ku_chain");
+    for serial in [chain.ee_serial.clone(), SerialNumber::from(0xFFFF)] {
+        assert!(matches!(
+            check_crl_validity(&chain, serial, 0x1FED_F00D + 1, NOT_AFTER_SECS),
+            Err(webpki::Error::CrlNotValidYet { .. })
+        ));
+    }
+}
+
+fn check_crl_validity(
+    chain: &CertChain,
+    serial: SerialNumber,
+    this_update: u64,
+    next_update: u64,
+) -> Result<(), webpki::Error> {
+    let crl =
         chain
             .int_a
-            .generate_crl(chain.ee_serial.clone(), None, Some(expired_next_update));
-
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(&ee_revoked_crl).unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
+            .generate_crl_with_updates_and_number(serial, None, this_update, next_update, 1);
+    let crls = [&BorrowedCertRevocationList::from_der(&crl).unwrap().into()];
+    let revocation = RevocationOptionsBuilder::new(&crls)
         .unwrap()
         .with_depth(RevocationCheckDepth::EndEntity)
         .with_status_policy(UnknownStatusPolicy::Allow)
         .with_expiration_policy(ExpirationPolicy::Enforce)
         .build();
 
-    assert!(matches!(
-        check_cert(
-            chain.ee_cert.der(),
-            &chain.intermediates(),
-            chain.root.der(),
-            Some(revocation),
-        ),
-        Err(webpki::Error::CrlExpired { .. })
-    ));
+    check_cert(
+        chain.ee_cert.der(),
+        &chain.intermediates(),
+        chain.root.der(),
+        Some(revocation),
+    )
 }
 
 #[test]

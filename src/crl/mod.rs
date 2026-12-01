@@ -156,19 +156,23 @@ impl RevocationOptions<'_> {
         crl.verify_signature(supported_sig_algs, issuer_spki, budget)
             .map_err(crl_signature_err)?;
 
+        // Verify that if the issuer has a KeyUsage bitstring it asserts cRLSign.
+        KeyUsageMode::CrlSign.check(issuer_ku)?;
+
+        if self.expiration_policy == ExpirationPolicy::Enforce {
+            crl.check_this_update(time)?;
+        }
+
+        // Try to find the cert serial in the verified CRL contents.
+        let cert_serial = path.cert.serial.as_slice_less_safe();
+        if crl.find_serial(cert_serial)?.is_some() {
+            return Err(Error::CertRevoked);
+        }
         if self.expiration_policy == ExpirationPolicy::Enforce {
             crl.check_expiration(time)?;
         }
 
-        // Verify that if the issuer has a KeyUsage bitstring it asserts cRLSign.
-        KeyUsageMode::CrlSign.check(issuer_ku)?;
-
-        // Try to find the cert serial in the verified CRL contents.
-        let cert_serial = path.cert.serial.as_slice_less_safe();
-        match crl.find_serial(cert_serial)? {
-            None => Ok(Some(CertNotRevoked::assertion())),
-            Some(_) => Err(Error::CertRevoked),
-        }
+        Ok(Some(CertNotRevoked::assertion()))
     }
 }
 
@@ -250,13 +254,11 @@ pub enum UnknownStatusPolicy {
 /// Describes how to handle the validity period of a CRL (`thisUpdate` and `nextUpdate`)
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum ExpirationPolicy {
-    /// Enforce the CRL `thisUpdate` and `nextUpdate` fields.
+    /// Require a current CRL to establish that a certificate is not revoked.
     ///
-    /// This ensures verification time is not before the time in the `thisUpdate` field,
-    /// and is before the time in the `nextUpdate` field.
-    ///
-    /// Treats an expired CRL as an error condition yielding [`Error::CrlExpired`], and
-    /// a CRL that is not yet valid as an error condition yielding [`Error::CrlNotValidYet`].
+    /// Before `thisUpdate`, the CRL yields [`Error::CrlNotValidYet`].
+    /// At or after `nextUpdate`, it still establishes revocation for a serial it lists.
+    /// If it omits the serial, it yields [`Error::CrlExpired`].
     Enforce,
     /// Ignore the CRL `thisUpdate` and `nextUpdate` fields.
     Ignore,
