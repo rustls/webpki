@@ -1117,6 +1117,241 @@ fn expired_crl_does_not_shadow_newer_revocation_when_ignoring_expiration() {
     );
 }
 
+// Only a CRL signed by the path issuer can establish the leaf's status.
+//
+// Give two issuers the same subject and their leaves the same serial. Have one issuer revoke its
+// leaf and swap which issuer signs the higher CRL number.
+#[test]
+fn same_scope_wrong_key_falls_back_to_issuer_signed_crl() {
+    let a = CertChain::with_crl_key_usage("same_scope_wrong_key");
+    let b = CertChain::with_crl_key_usage("same_scope_wrong_key");
+    for (clean_number, revoked_number) in [(10, 11), (11, 10)] {
+        let clean = a.int_a.generate_crl_with_updates_and_number(
+            SerialNumber::from(0xFFFF),
+            None,
+            NOT_BEFORE_SECS + clean_number,
+            NOT_AFTER_SECS,
+            clean_number,
+        );
+        let revoked = b.int_a.generate_crl_with_updates_and_number(
+            b.ee_serial.clone(),
+            None,
+            NOT_BEFORE_SECS + revoked_number,
+            NOT_AFTER_SECS,
+            revoked_number,
+        );
+        let crls = [&clean, &revoked];
+        assert_crls(&a, crls, ExpirationPolicy::Enforce, Ok(()));
+        assert_crls(
+            &b,
+            crls,
+            ExpirationPolicy::Enforce,
+            Err(webpki::Error::CertRevoked),
+        );
+        assert_crls(
+            &a,
+            [&revoked],
+            ExpirationPolicy::Enforce,
+            Err(webpki::Error::InvalidCrlSignatureForPublicKey),
+        );
+    }
+}
+
+// An expired CRL still establishes the issuer's CRL number.
+//
+// Pair an older clean CRL with an expired higher number that lists or omits the leaf. Check both
+// expiration policies and what happens when two CRLs share the higher number.
+#[test]
+fn same_scope_authenticated_higher_number_is_expired() {
+    let chain = CertChain::no_key_usages("same_scope_expired");
+    let current = chain.int_a.generate_crl_with_updates_and_number(
+        SerialNumber::from(0xFFFF),
+        None,
+        NOT_BEFORE_SECS,
+        NOT_AFTER_SECS,
+        10,
+    );
+    let expired = |serial| {
+        chain.int_a.generate_crl_with_updates_and_number(
+            serial,
+            None,
+            NOT_BEFORE_SECS + 1,
+            NOT_BEFORE_SECS + 2,
+            1234,
+        )
+    };
+    let expired_clean = expired(SerialNumber::from(0xFFFF));
+    let expired_revoked = expired(chain.ee_serial.clone());
+    let expiration_error = webpki::Error::CrlExpired {
+        time: UnixTime::since_unix_epoch(Duration::from_secs(0x1FED_F00D)),
+        next_update: UnixTime::since_unix_epoch(Duration::from_secs(NOT_BEFORE_SECS + 2)),
+    };
+    assert_crls(
+        &chain,
+        [&current, &expired_clean],
+        ExpirationPolicy::Enforce,
+        Err(expiration_error.clone()),
+    );
+    assert_crls(
+        &chain,
+        [&current, &expired_clean],
+        ExpirationPolicy::Ignore,
+        Ok(()),
+    );
+
+    // Both failures have the same CRL number. The expiration error outranks the signature error.
+    let wrong_key = chain.int_a.generate_crl_bad_sig(chain.ee_serial.clone());
+    assert_crls(
+        &chain,
+        [&wrong_key, &expired_clean],
+        ExpirationPolicy::Enforce,
+        Err(expiration_error),
+    );
+
+    // A usable CRL with the same number can still establish the status.
+    let current_tie = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    assert_crls(
+        &chain,
+        [&current_tie, &expired_clean],
+        ExpirationPolicy::Enforce,
+        Ok(()),
+    );
+    for policy in [ExpirationPolicy::Ignore, ExpirationPolicy::Enforce] {
+        for clean in [&current, &current_tie] {
+            assert_crls(
+                &chain,
+                [clean, &expired_revoked],
+                policy,
+                Err(webpki::Error::CertRevoked),
+            );
+        }
+    }
+}
+
+// An unreadable entry in a signed CRL prevents fallback to an older clean CRL.
+//
+// Sign a higher-numbered CRL with a revocation date before the Unix epoch. Owned construction and
+// borrowed lookup must both report BadDerTime.
+#[test]
+fn same_scope_authenticated_higher_number_has_unusable_entries() {
+    let chain = CertChain::no_key_usages("same_scope_bad_entry");
+    let clean = chain.int_a.generate_crl_with_updates_and_number(
+        SerialNumber::from(0xFFFF),
+        None,
+        NOT_BEFORE_SECS,
+        NOT_AFTER_SECS,
+        10,
+    );
+    let mut newer = crl_params(chain.ee_serial.clone(), None, None);
+    // webpki cannot represent an entry's revocation date before the Unix epoch.
+    newer.revoked_certs[0].revocation_time = date_time_ymd(1969, 12, 31);
+    let newer = newer.signed_by(&chain.int_a.issuer).unwrap();
+    #[cfg(feature = "alloc")]
+    assert_eq!(
+        OwnedCertRevocationList::from_der(newer.der()).unwrap_err(),
+        webpki::Error::BadDerTime
+    );
+
+    let borrowed =
+        [&clean, newer.der()].map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
+    assert_parsed_crls(
+        &chain,
+        borrowed,
+        ExpirationPolicy::Ignore,
+        Err(webpki::Error::BadDerTime),
+    );
+}
+
+// Within one scope, the highest authenticated CRL number determines revocation.
+//
+// Give clean and revoking CRLs the same update times. Vary their numbers, including a tie, and
+// check that a higher number signed with the wrong key cannot override them.
+#[test]
+fn same_scope_newest_authenticated_crl_wins() {
+    let chain = CertChain::no_key_usages("same_scope_usable");
+    let crl = |serial, number| {
+        chain.int_a.generate_crl_with_updates_and_number(
+            serial,
+            None,
+            NOT_BEFORE_SECS,
+            NOT_AFTER_SECS,
+            number,
+        )
+    };
+    let clean = crl(SerialNumber::from(0xFFFF), 11);
+    assert_crls(&chain, [&clean, &clean], ExpirationPolicy::Enforce, Ok(()));
+    for (number, expected) in [
+        (10, Ok(())),
+        (12, Err(webpki::Error::CertRevoked)),
+        // The CA misissued two different complete CRLs with the same number and scope.
+        (11, Err(webpki::Error::CertRevoked)),
+    ] {
+        let revoked = crl(chain.ee_serial.clone(), number);
+        assert_crls(
+            &chain,
+            [&clean, &revoked],
+            ExpirationPolicy::Enforce,
+            expected,
+        );
+    }
+    // After the highest number fails authentication, 12 still supersedes 11.
+    let wrong_key = chain.int_a.generate_crl_bad_sig(chain.ee_serial.clone());
+    let revoked = crl(chain.ee_serial.clone(), 12);
+    assert_crls(
+        &chain,
+        [&clean, &wrong_key, &revoked],
+        ExpirationPolicy::Enforce,
+        Err(webpki::Error::CertRevoked),
+    );
+}
+
+fn assert_crls<const N: usize>(
+    chain: &CertChain,
+    crls: [&CertificateRevocationListDer<'_>; N],
+    expiration: ExpirationPolicy,
+    expected: Result<(), webpki::Error>,
+) {
+    #[cfg(feature = "alloc")]
+    {
+        let owned = crls.map(|der| OwnedCertRevocationList::from_der(der).unwrap().into());
+        assert_parsed_crls(chain, owned, expiration, expected.clone());
+    }
+    let borrowed = crls.map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
+    assert_parsed_crls(chain, borrowed, expiration, expected);
+}
+
+fn assert_parsed_crls<const N: usize>(
+    chain: &CertChain,
+    crls: [CertRevocationList<'_>; N],
+    expiration: ExpirationPolicy,
+    expected: Result<(), webpki::Error>,
+) {
+    let mut reversed = crls.each_ref();
+    reversed.reverse();
+    for crls in [crls.each_ref(), reversed] {
+        for policy in [UnknownStatusPolicy::Allow, UnknownStatusPolicy::Deny] {
+            let options = RevocationOptionsBuilder::new(&crls)
+                .unwrap()
+                .with_depth(RevocationCheckDepth::EndEntity)
+                .with_status_policy(policy)
+                .with_expiration_policy(expiration)
+                .build();
+            assert_eq!(
+                check_cert(
+                    chain.ee_cert.der(),
+                    &chain.intermediates(),
+                    chain.root.der(),
+                    Some(options)
+                ),
+                expected,
+                "{policy:?}, {expiration:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn crl_number_in_other_partition_does_not_shadow_revoked_partition() {
     let chain = CertChain::with_crl_dps("partitioned_crl_order", vec![MATCHING_URI.to_string()]);

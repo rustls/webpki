@@ -189,14 +189,15 @@ pub(crate) struct CrlNumber<'a> {
     value: &'a [u8],
 }
 
+impl Ord for CrlNumber<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.value.len(), self.value).cmp(&(other.value.len(), other.value))
+    }
+}
+
 impl PartialOrd for CrlNumber<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(
-            self.value
-                .len()
-                .cmp(&other.value.len())
-                .then_with(|| self.value.cmp(other.value)),
-        )
+        Some(self.cmp(other))
     }
 }
 
