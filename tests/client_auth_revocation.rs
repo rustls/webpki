@@ -569,6 +569,50 @@ fn int_revoked_no_ku_chain_depth() {
     );
 }
 
+// A superseded intermediate must not prevent validation through its replacement.
+//
+// Issue a second certificate for the same key and revoke only the original serial. Try both
+// candidate orders, then check that the original alone fails.
+#[test]
+fn path_builds_past_revoked_intermediate() {
+    let chain = CertChain::with_crl_key_usage("revoked_intermediate");
+    let mut params = chain.int_a.params.clone();
+    params.serial_number = Some(SerialNumber::from(2));
+    let sibling = params
+        .signed_by(chain.int_a.issuer.key(), &chain.int_b.issuer)
+        .unwrap();
+
+    let leaf_crl = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    let mut issuer_crl = crl_params(chain.int_a.serial.clone(), None, None);
+    issuer_crl.revoked_certs[0].reason_code = Some(RevocationReason::Superseded);
+    let issuer_crl = issuer_crl.signed_by(&chain.int_b.issuer).unwrap();
+    let crls = [&leaf_crl, issuer_crl.der()]
+        .map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
+    let crls = crls.each_ref();
+    let revoked = chain.int_a.issuer.der().as_ref();
+    let sibling = sibling.der().as_ref();
+
+    for policy in [UnknownStatusPolicy::Allow, UnknownStatusPolicy::Deny] {
+        let options = RevocationOptionsBuilder::new(&crls)
+            .unwrap()
+            .with_status_policy(policy)
+            .build();
+        let check = |intermediates: &[&[u8]]| {
+            check_cert(
+                chain.ee_cert.der(),
+                intermediates,
+                chain.int_b.issuer.der(),
+                Some(options),
+            )
+        };
+        assert_eq!(check(&[revoked]), Err(webpki::Error::CertRevoked));
+        assert_eq!(check(&[revoked, sibling]), Ok(()));
+        assert_eq!(check(&[sibling, revoked]), Ok(()));
+    }
+}
+
 #[test]
 fn int_revoked_crl_ku_chain_depth() {
     let chain = CertChain::with_crl_key_usage("ku_chain");
