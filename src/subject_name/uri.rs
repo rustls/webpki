@@ -347,7 +347,27 @@ mod tests {
         let path = proptest::string::string_regex("(/[A-Za-z0-9._~-]{0,6}){0,3}").unwrap();
         let query = proptest::string::string_regex("(\\?[a-z0-9=&._-]{0,8})?").unwrap();
         let fragment = proptest::string::string_regex("(#[a-z0-9._-]{0,8})?").unwrap();
-        (path, query, fragment)
-            .prop_map(|(path, query, fragment)| format!("{path}{query}{fragment}"))
+        prop_oneof![
+            (path, query, fragment)
+                .prop_map(|(path, query, fragment)| format!("{path}{query}{fragment}")),
+            (prop::sample::select(&["/", "?", "#"][..]), tail_junk())
+                .prop_map(|(start, junk)| format!("{start}{junk}")),
+        ]
+    }
+
+    /// Up to 8 characters that may not be valid in a path, query or fragment, mixed with ones that
+    /// are.
+    fn tail_junk() -> impl Strategy<Value = String> {
+        let allowed =
+            proptest::string::string_regex("[A-Za-z0-9._~!$&'()*+,;=:@/?-]|%[0-9A-F]{2}").unwrap();
+        let special = prop::sample::select(
+            &[
+                ' ', '"', '<', '>', '\\', '^', '`', '{', '|', '}', '%', '#', 'é',
+            ][..],
+        )
+        .prop_map(String::from);
+        let any = (0u8..0x80).prop_map(|b| String::from(char::from(b)));
+        prop::collection::vec(prop_oneof![allowed, special, any], 0..=8)
+            .prop_map(|parts| parts.concat())
     }
 }
