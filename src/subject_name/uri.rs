@@ -56,10 +56,22 @@ fn host_of(uri: untrusted::Input<'_>) -> Option<untrusted::Input<'_>> {
     let rest = rest.strip_prefix(b"//")?;
 
     // authority ends at the first "/", "?", or "#".
-    let authority = match split_once(rest, |&b| matches!(b, b'/' | b'?' | b'#')) {
-        Some((authority, _)) => authority,
-        None => rest,
+    let end = rest
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(end);
+
+    // path-abempty [ "?" query ] [ "#" fragment ] follow, where
+    // path-abempty = *( "/" *pchar ), query = fragment = *( pchar / "/" / "?" ),
+    // pchar = unreserved / pct-encoded / sub-delims / ":" / "@"
+    let (path_query, fragment) = match split_once(rest, |&b| b == b'#') {
+        Some((path_query, fragment)) => (path_query, fragment),
+        None => (rest, &b""[..]),
     };
+    if !is_encoded(path_query, b":@/?") || !is_encoded(fragment, b":@/?") {
+        return None;
+    }
 
     // authority = [ userinfo "@" ] host [ ":" port ]
     // userinfo can't contain "@", so it ends at the first one.
@@ -189,6 +201,19 @@ mod tests {
         assert_eq!(host(b"evil.com/x://example.com"), None);
         assert_eq!(host(b"1http://example.com"), None);
         assert_eq!(host(b"://example.com"), None);
+    }
+
+    #[test]
+    fn path_query_fragment() {
+        assert_eq!(
+            host(b"https://example.com/a:@!$&'()*+,;=%20/?b/?#c/?"),
+            Some(&b"example.com"[..])
+        );
+        assert_eq!(host(b"https://example.com/ x"), None);
+        assert_eq!(host(b"https://example.com/%zz"), None);
+        assert_eq!(host("https://example.com/\u{e9}".as_bytes()), None);
+        assert_eq!(host(b"https://example.com?a\"b"), None);
+        assert_eq!(host(b"https://example.com#a#b"), None);
     }
 
     #[test]
