@@ -44,6 +44,10 @@ impl<'a> RevocationOptionsBuilder<'a> {
     /// By default revocation checking will *not* fail if the verification time is beyond the time
     /// in the CRL nextUpdate field. This can be customized using the
     /// [RevocationOptionsBuilder::with_expiration_policy] method.
+    ///
+    /// Within each applicable scope (same DER-encoded issuer and issuing distribution point),
+    /// the highest CRL number verified with the path issuer's key takes precedence. If a usable
+    /// CRL at that number lists the certificate, a clean CRL in another scope cannot override it.
     pub fn new(crls: &'a [&'a CertRevocationList<'a>]) -> Result<Self, CrlsRequired> {
         if crls.is_empty() {
             return Err(CrlsRequired(()));
@@ -118,21 +122,43 @@ impl RevocationOptions<'_> {
             return Ok(None);
         }
 
-        // Keep the first applicable scope. CRL numbers can only be compared within it.
-        let mut remaining = self.crls.iter();
-        let Some(&first) = remaining.find(|crl| crl.authoritative(path)) else {
-            return match self.status_policy {
-                UnknownStatusPolicy::Allow => Ok(None),
-                UnknownStatusPolicy::Deny => Err(Error::UnknownRevocationStatus),
-            };
-        };
-        let scope = crls_in_scope(first, remaining.as_slice());
-        if self.scope_lists_serial(scope, path.cert.serial(), issuer_ku, time, |crl| {
-            crl.verify_signature(supported_sig_algs, issuer_spki, budget)
-        })? {
-            return Err(Error::CertRevoked);
+        let serial = path.cert.serial();
+        let mut error: Option<Error> = None;
+        let mut not_revoked = false;
+        for (i, first) in self.crls.iter().copied().enumerate() {
+            // Visit each applicable scope once. Only the caller supplies CRLs, so its
+            // slice bounds the number of issuer and distribution point comparisons.
+            if !first.authoritative(path)
+                || self.crls[..i].iter().any(|crl| {
+                    crl.issuer() == first.issuer()
+                        && crl.issuing_distribution_point() == first.issuing_distribution_point()
+                })
+            {
+                continue;
+            }
+
+            let scope = crls_in_scope(first, &self.crls[i + 1..]);
+            match self.scope_lists_serial(scope, serial, issuer_ku, time, |crl| {
+                crl.verify_signature(supported_sig_algs, issuer_spki, budget)
+            }) {
+                Ok(true) => return Err(Error::CertRevoked),
+                Ok(false) => not_revoked = true,
+                Err(err) if err.is_fatal() => return Err(err),
+                Err(err) => {
+                    error = Some(match error {
+                        Some(previous) => previous.most_specific(err),
+                        None => err,
+                    });
+                }
+            }
         }
-        Ok(Some(CertNotRevoked::assertion()))
+
+        match (not_revoked, error, self.status_policy) {
+            (true, _, _) => Ok(Some(CertNotRevoked::assertion())),
+            (_, Some(err), _) => Err(err),
+            (_, None, UnknownStatusPolicy::Allow) => Ok(None),
+            (_, None, UnknownStatusPolicy::Deny) => Err(Error::UnknownRevocationStatus),
+        }
     }
 
     fn scope_lists_serial<'a>(

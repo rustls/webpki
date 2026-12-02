@@ -1307,6 +1307,121 @@ fn same_scope_newest_authenticated_crl_wins() {
     );
 }
 
+// A revocation in either applicable scope must reject the leaf.
+//
+// Pair a lower-numbered listing with a higher-numbered clean CRL. Swap which scope lists the leaf
+// and vary the other scope's URI, mirrors, or certificate role restriction.
+#[test]
+fn distinct_scopes_revocation_in_either_scope_wins() {
+    let second_uri = "http://example.com/second.crl";
+    let chain = CertChain::with_cert_dps(
+        "distinct_scopes",
+        [MATCHING_URI, second_uri]
+            .map(|uri| CrlDistributionPoint {
+                uris: vec![uri.into()],
+            })
+            .into(),
+    );
+    let mut mirrors = matching_idp();
+    mirrors
+        .distribution_point
+        .uris
+        .push("http://mirror.example.com/valid.crl".into());
+    let mut leaf_only = matching_idp();
+    leaf_only.scope = Some(rcgen::CrlScope::UserCertsOnly);
+
+    for other in [None, Some(idp(second_uri)), Some(mirrors), Some(leaf_only)] {
+        for (clean_scope, revoked_scope) in [
+            (other.clone(), Some(matching_idp())),
+            (Some(matching_idp()), other),
+        ] {
+            let clean = chain.int_a.generate_crl_with_updates_and_number(
+                SerialNumber::from(0xFFFF),
+                clean_scope,
+                NOT_BEFORE_SECS,
+                NOT_AFTER_SECS,
+                10,
+            );
+            let revoked = chain.int_a.generate_crl_with_updates_and_number(
+                chain.ee_serial.clone(),
+                revoked_scope,
+                NOT_BEFORE_SECS,
+                NOT_AFTER_SECS,
+                1,
+            );
+            assert_crls(
+                &chain,
+                [&clean, &revoked],
+                ExpirationPolicy::Enforce,
+                Err(webpki::Error::CertRevoked),
+            );
+        }
+    }
+}
+
+// A current clean partition cannot override an expired issuer-wide listing.
+//
+// Keep the partition fixed and vary whether the expired CRL lists the leaf. Check both expiration
+// policies and both input orders.
+#[test]
+fn distinct_scopes_expired_issuer_wide_and_current_partition() {
+    let chain = CertChain::with_crl_dps("expired_issuer_wide", vec![MATCHING_URI.into()]);
+    let clean_partition =
+        chain
+            .int_a
+            .generate_crl(SerialNumber::from(0xFFFF), Some(matching_idp()), None);
+    for (serial, expected) in [
+        (chain.ee_serial.clone(), Err(webpki::Error::CertRevoked)),
+        (SerialNumber::from(0xFFFF), Ok(())),
+    ] {
+        let expired = chain
+            .int_a
+            .generate_crl(serial, None, Some(NOT_BEFORE_SECS + 1));
+        for policy in [ExpirationPolicy::Enforce, ExpirationPolicy::Ignore] {
+            assert_crls(
+                &chain,
+                [&expired, &clean_partition],
+                policy,
+                expected.clone(),
+            );
+        }
+    }
+}
+
+// A usable scope can establish status when another scope fails.
+//
+// Pair a wrong-key CRL with a clean partition, then expire the partition. When both scopes fail,
+// the expiration error should take precedence over the signature error.
+#[test]
+fn distinct_scopes_clean_or_most_specific_error() {
+    let chain = CertChain::with_crl_dps("clean_or_error", vec![MATCHING_URI.into()]);
+    let wrong_key = chain.int_a.generate_crl_bad_sig(chain.ee_serial.clone());
+    let clean = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), Some(matching_idp()), None);
+    assert_crls(
+        &chain,
+        [&wrong_key, &clean],
+        ExpirationPolicy::Enforce,
+        Ok(()),
+    );
+
+    let expired = chain.int_a.generate_crl(
+        SerialNumber::from(0xFFFF),
+        Some(matching_idp()),
+        Some(NOT_BEFORE_SECS + 1),
+    );
+    assert_crls(
+        &chain,
+        [&wrong_key, &expired],
+        ExpirationPolicy::Enforce,
+        Err(webpki::Error::CrlExpired {
+            time: UnixTime::since_unix_epoch(Duration::from_secs(0x1FED_F00D)),
+            next_update: UnixTime::since_unix_epoch(Duration::from_secs(NOT_BEFORE_SECS + 1)),
+        }),
+    );
+}
+
 fn assert_crls<const N: usize>(
     chain: &CertChain,
     crls: [&CertificateRevocationListDer<'_>; N],
