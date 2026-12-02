@@ -138,10 +138,28 @@ impl RevocationOptions<'_> {
             }
 
             let scope = crls_in_scope(first, &self.crls[i + 1..]);
+            // Both full and partitioned CRLs can name a distribution point. If the certificate
+            // names none, the CRL's name alone cannot tell us whether it covers the certificate.
+            let revocations_only = path.cert.crl_distribution_points.is_none()
+                && first.issuing_distribution_point().is_some();
+            // Skip signature checks if no CRL in this named scope lists the serial. If any
+            // copy lists it, check the highest authenticated number below to see whether the
+            // issuer signed the listing or superseded it with a newer CRL.
+            if revocations_only
+                && !scope
+                    .clone()
+                    .any(|crl| matches!(crl.find_serial(serial), Ok(Some(_))))
+            {
+                continue;
+            }
+
             match self.scope_lists_serial(scope, serial, issuer_ku, time, |crl| {
                 crl.verify_signature(supported_sig_algs, issuer_spki, budget)
             }) {
                 Ok(true) => return Err(Error::CertRevoked),
+                // A verified omission settles this scope, including any failed signatures within
+                // it. A named CRL cannot clear a certificate without distribution points.
+                Ok(false) if revocations_only => continue,
                 Ok(false) => not_revoked = true,
                 Err(err) if err.is_fatal() => return Err(err),
                 Err(err) => {

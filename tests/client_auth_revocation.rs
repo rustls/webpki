@@ -704,39 +704,165 @@ fn crl_with_idp_names(chain: &CertChain, names: &[&[u8]]) -> Vec<u8> {
     crl
 }
 
-// Chain with no CRL distribution points in certs, but CRL has an IDP.
-// CRL should still be considered relevant because certs have no DP.
+// A partition can revoke a leaf that omits CRL distribution points.
+//
+// Check a listing and an omission from the partition, alone and with a clean issuer-wide CRL. Only
+// the issuer-wide CRL can establish a clean status for this leaf.
 #[test]
 fn ee_no_dp_crl_idp() {
-    let chain = CertChain::no_key_usages("no_ku_chain");
-    let ee_crl = chain.int_a.generate_crl(
-        SerialNumber::from(0xFFFF),
-        Some(CrlIssuingDistributionPoint {
-            distribution_point: CrlDistributionPoint {
-                uris: VALID_CRL_DP_URIS.iter().map(|s| s.to_string()).collect(),
-            },
-            scope: None,
-        }),
-        None,
+    let chain = CertChain::no_key_usages("no_dp");
+    let partition = |serial| chain.int_a.generate_crl(serial, Some(matching_idp()), None);
+    let clean = partition(SerialNumber::from(0xFFFF));
+    let revoked = partition(chain.ee_serial.clone());
+    let issuer_wide = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    let policy = ExpirationPolicy::Enforce;
+
+    assert_crls(
+        &chain,
+        [&clean],
+        policy,
+        Err(webpki::Error::UnknownRevocationStatus),
+    );
+    assert_crls(&chain, [&revoked], policy, Err(webpki::Error::CertRevoked));
+    assert_crls(&chain, [&issuer_wide, &clean], policy, Ok(()));
+    assert_crls(
+        &chain,
+        [&issuer_wide, &revoked],
+        policy,
+        Err(webpki::Error::CertRevoked),
+    );
+}
+
+// A partition can also revoke an intermediate that omits CRL distribution points.
+//
+// Use a clean issuer-wide CRL for the leaf so either unknown-status policy reaches the
+// intermediate. List the intermediate in its issuer's partition.
+#[test]
+fn int_no_dp_crl_idp() {
+    let chain = CertChain::no_key_usages("int_no_dp");
+    let ee_clean = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    let int_revoked =
+        chain
+            .int_b
+            .generate_crl(chain.int_a.serial.clone(), Some(matching_idp()), None);
+    let crls = [&ee_clean, &int_revoked]
+        .map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
+    let crls = crls.each_ref();
+    for policy in [UnknownStatusPolicy::Deny, UnknownStatusPolicy::Allow] {
+        let revocation = RevocationOptionsBuilder::new(&crls)
+            .unwrap()
+            .with_status_policy(policy)
+            .build();
+        assert_eq!(
+            check_cert(
+                chain.ee_cert.der(),
+                &[chain.int_a.issuer.der()],
+                chain.int_b.issuer.der(),
+                Some(revocation),
+            ),
+            Err(webpki::Error::CertRevoked),
+        );
+    }
+}
+
+// A newer signed omission supersedes an older listing in the same partition.
+//
+// For a leaf without distribution points, list the serial at number 10 and omit it at 11. Add a
+// wrong-key CRL to check how signature errors are handled inside and outside that scope.
+#[test]
+fn ee_no_dp_partition_uses_highest_authenticated_number() {
+    let chain = CertChain::no_key_usages("no_dp_number");
+    let partition = |serial, number| {
+        chain.int_a.generate_crl_with_updates_and_number(
+            serial,
+            Some(matching_idp()),
+            NOT_BEFORE_SECS,
+            NOT_AFTER_SECS,
+            number,
+        )
+    };
+    let listing = partition(chain.ee_serial.clone(), 10);
+    let omission = partition(SerialNumber::from(0xFFFF), 11);
+    let policy = ExpirationPolicy::Enforce;
+    assert_crls(
+        &chain,
+        [&listing, &omission],
+        policy,
+        Err(webpki::Error::UnknownRevocationStatus),
     );
 
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(&ee_crl).unwrap(),
-    )];
+    let other = CertChain::no_key_usages("no_dp_number");
+    let wrong_key = other
+        .int_a
+        .generate_crl(chain.ee_serial.clone(), Some(matching_idp()), None);
+    // The authenticated omission at 11 supersedes the listing at 10 and disposes of a
+    // signature error at 1234 in this partition.
+    assert_crls(
+        &chain,
+        [&listing, &omission, &wrong_key],
+        policy,
+        Err(webpki::Error::UnknownRevocationStatus),
+    );
+    // An error from another scope still applies.
+    let wrong_issuer_wide = other
+        .int_a
+        .generate_crl(chain.ee_serial.clone(), None, None);
+    assert_crls(
+        &chain,
+        [&omission, &listing, &wrong_issuer_wide],
+        policy,
+        Err(webpki::Error::InvalidCrlSignatureForPublicKey),
+    );
+}
 
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
+// A partition listing must verify with the leaf issuer's key.
+//
+// Sign the listing with a different key under the same issuer name. Check the signature error alone
+// and the leaf's status when a clean issuer-wide CRL is also available.
+#[test]
+fn ee_no_dp_partition_listing_requires_issuer_signature() {
+    let chain = CertChain::no_key_usages("no_dp_signature");
+    let other = CertChain::no_key_usages("no_dp_signature");
+    let wrong_key = other
+        .int_a
+        .generate_crl(chain.ee_serial.clone(), Some(matching_idp()), None);
+    let policy = ExpirationPolicy::Enforce;
+    assert_crls(
+        &chain,
+        [&wrong_key],
+        policy,
+        Err(webpki::Error::InvalidCrlSignatureForPublicKey),
+    );
 
-    assert_eq!(
-        check_cert(
-            chain.ee_cert.der(),
-            &chain.intermediates(),
-            chain.root.der(),
-            Some(revocation),
-        ),
-        Ok(())
+    let clean = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    assert_crls(&chain, [&wrong_key, &clean], policy, Ok(()));
+}
+
+// Irrelevant partitions must not exhaust the signature budget.
+//
+// Supply 150 named partitions that all omit a leaf without distribution points. Check that the
+// result follows the unknown-status policy.
+#[test]
+fn ee_no_dp_many_partitions() {
+    let chain = CertChain::no_key_usages("no_dp_many_partitions");
+    let partitions: [_; 150] = core::array::from_fn(|i| {
+        chain.int_a.generate_crl(
+            SerialNumber::from(0xFFFF),
+            Some(idp(&format!("http://example.com/{i}.crl"))),
+            None,
+        )
+    });
+    assert_crls(
+        &chain,
+        partitions.each_ref(),
+        ExpirationPolicy::Enforce,
+        Err(webpki::Error::UnknownRevocationStatus),
     );
 }
 
@@ -1426,27 +1552,31 @@ fn assert_crls<const N: usize>(
     chain: &CertChain,
     crls: [&CertificateRevocationListDer<'_>; N],
     expiration: ExpirationPolicy,
-    expected: Result<(), webpki::Error>,
+    expected_under_deny: Result<(), webpki::Error>,
 ) {
     #[cfg(feature = "alloc")]
     {
         let owned = crls.map(|der| OwnedCertRevocationList::from_der(der).unwrap().into());
-        assert_parsed_crls(chain, owned, expiration, expected.clone());
+        assert_parsed_crls(chain, owned, expiration, expected_under_deny.clone());
     }
     let borrowed = crls.map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
-    assert_parsed_crls(chain, borrowed, expiration, expected);
+    assert_parsed_crls(chain, borrowed, expiration, expected_under_deny);
 }
 
 fn assert_parsed_crls<const N: usize>(
     chain: &CertChain,
     crls: [CertRevocationList<'_>; N],
     expiration: ExpirationPolicy,
-    expected: Result<(), webpki::Error>,
+    expected_under_deny: Result<(), webpki::Error>,
 ) {
     let mut reversed = crls.each_ref();
     reversed.reverse();
     for crls in [crls.each_ref(), reversed] {
         for policy in [UnknownStatusPolicy::Allow, UnknownStatusPolicy::Deny] {
+            let expected = match (&expected_under_deny, policy) {
+                (Err(webpki::Error::UnknownRevocationStatus), UnknownStatusPolicy::Allow) => Ok(()),
+                _ => expected_under_deny.clone(),
+            };
             let options = RevocationOptionsBuilder::new(&crls)
                 .unwrap()
                 .with_depth(RevocationCheckDepth::EndEntity)

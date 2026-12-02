@@ -82,22 +82,14 @@ impl CertRevocationList<'_> {
         }
     }
 
-    /// Returns true if the CRL can be considered authoritative for the given certificate.
+    /// Returns whether this CRL can establish revocation for the certificate on this path.
     ///
-    /// A CRL is considered authoritative for a certificate when:
-    ///   * The certificate issuer matches the CRL issuer and,
-    ///     * The certificate has no CRL distribution points, and the CRL has no issuing distribution
-    ///       point extension.
-    ///     * Or, the certificate has no CRL distribution points, but the CRL has an issuing
-    ///       distribution point extension with a scope that includes the certificate.
-    ///     * Or, the certificate has CRL distribution points, and the CRL has an issuing
-    ///       distribution point extension with a scope that includes the certificate, and at least
-    ///       one distribution point full name is a URI type general name that can also be found in
-    ///       the CRL issuing distribution point full name general name sequence.
-    ///     * Or, the certificate has CRL distribution points, and the CRL has no issuing
-    ///       distribution point extension.
+    /// The issuers must match. If the CRL has an issuing distribution point, its scope must
+    /// include the certificate's role. A certificate with CRL distribution points must also
+    /// name a matching URI when the CRL names a partition.
     ///
-    /// In all other circumstances the CRL is not considered authoritative.
+    /// For a certificate without distribution points, a named partition can establish revocation
+    /// only by listing the serial.
     pub(crate) fn authoritative(&self, path: &PathNode<'_>) -> bool {
         // In all cases we require that the authoritative CRL have the same issuer
         // as the certificate. Recall we do not support indirect CRLs.
@@ -715,8 +707,7 @@ impl<'a> IssuingDistributionPoint<'a> {
         }
 
         let Some(cert_dps) = node.cert.crl_distribution_points() else {
-            // If the certificate has no distribution points, then the CRL can be authoritative
-            // based on the issuer matching and the scope including the cert.
+            // A partition can still revoke a certificate that omits distribution points.
             return true;
         };
 
