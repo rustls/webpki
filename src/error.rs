@@ -140,7 +140,7 @@ pub enum Error {
     /// containing invalid characters or invalid labels.
     MalformedDnsIdentifier,
 
-    /// The certificate extensions are malformed.
+    /// The certificate or CRL extensions are malformed.
     ///
     /// In particular, webpki requires the DNS name(s) be in the subjectAltName
     /// extension as required by the CA/Browser Forum Baseline Requirements
@@ -198,8 +198,8 @@ pub enum Error {
     /// The certificate contains an unsupported critical extension.
     UnsupportedCriticalExtension,
 
-    /// The CRL contains an issuing distribution point with no distribution point name,
-    /// or a distribution point name relative to an issuer.
+    /// The CRL's issuing distribution point omits the distribution point name,
+    /// uses a name relative to the issuer, or includes a non-URI general name.
     UnsupportedCrlIssuingDistributionPoint,
 
     /// The CRL is not a v2 X.509 CRL.

@@ -1,0 +1,59 @@
+SEQUENCE {
+  SEQUENCE {
+    INTEGER { 1 }
+    SEQUENCE {
+      # ed25519
+      OBJECT_IDENTIFIER { 1.3.101.112 }
+    }
+    SEQUENCE {
+      SET {
+        SEQUENCE {
+          # commonName
+          OBJECT_IDENTIFIER { 2.5.4.3 }
+          UTF8String { "Test CA" }
+        }
+      }
+    }
+    UTCTime { "251101000000Z" }
+    UTCTime { "251108000000Z" }
+    SEQUENCE {
+      SEQUENCE {
+        INTEGER { 1 }
+        UTCTime { "251101000000Z" }
+      }
+      SEQUENCE {
+        INTEGER { 2 }
+        UTCTime { "251101000000Z" }
+        SEQUENCE {
+          SEQUENCE {
+            OBJECT_IDENTIFIER { 2.5.29.99 }
+            BOOLEAN { TRUE }
+            OCTET_STRING {
+              NULL {}
+            }
+          }
+        }
+      }
+      SEQUENCE {
+        INTEGER { 3 }
+        UTCTime { "251101000000Z" }
+      }
+    }
+    [0] {
+      SEQUENCE {
+        SEQUENCE {
+          # cRLNumber
+          OBJECT_IDENTIFIER { 2.5.29.20 }
+          OCTET_STRING {
+            INTEGER { 1 }
+          }
+        }
+      }
+    }
+  }
+  SEQUENCE {
+    # ed25519
+    OBJECT_IDENTIFIER { 1.3.101.112 }
+  }
+  BIT_STRING { b`` }
+}
