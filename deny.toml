@@ -9,15 +9,6 @@ allow = [
 ]
 confidence-threshold = 1.0
 
-# XXX: Figure out how to deal with the Google-source test data
-# https://github.com/briansmith/webpki/issues/148.
-[[licenses.clarify]]
-name = "rustls-webpki"
-expression = "LicenseRef-webpki"
-license-files = [
-    { path = "LICENSE", hash = 0x001c7e6c },
-]
-
 [bans]
 wildcards = "deny"
 # Allow git/path dev-dependencies (like limbo-harness-support) without version specs
