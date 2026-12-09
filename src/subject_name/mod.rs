@@ -345,44 +345,12 @@ impl fmt::Debug for IpAddrSlice<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0.len() {
             4 => {
-                let mut first = true;
-                for byte in self.0 {
-                    match first {
-                        true => first = false,
-                        false => f.write_str(".")?,
-                    }
-
-                    write!(f, "{byte}")?;
-                }
-
-                Ok(())
+                let bytes = <[u8; 4]>::try_from(self.0).map_err(|_| fmt::Error)?;
+                write!(f, "{}", core::net::Ipv4Addr::from(bytes))
             }
             16 => {
-                let (mut first, mut skipping) = (true, false);
-                for group in self.0.chunks_exact(2) {
-                    match (first, group == [0, 0], skipping) {
-                        (true, _, _) => first = false,
-                        (false, false, false) => f.write_str(":")?,
-                        (false, true, _) => {
-                            skipping = true;
-                            continue;
-                        }
-                        (false, false, true) => {
-                            skipping = false;
-                            f.write_str("::")?;
-                        }
-                    }
-
-                    if group[0] != 0 {
-                        write!(f, "{:x}", group[0])?;
-                    }
-
-                    match group[0] {
-                        0 => write!(f, "{:x}", group[1])?,
-                        _ => write!(f, "{:02x}", group[1])?,
-                    }
-                }
-                Ok(())
+                let bytes = <[u8; 16]>::try_from(self.0).map_err(|_| fmt::Error)?;
+                write!(f, "{}", core::net::Ipv6Addr::from(bytes))
             }
             _ => {
                 f.write_str("[invalid: ")?;
@@ -433,6 +401,37 @@ mod tests {
             ),
             "IpAddress(2001::db8)"
         );
+
+        for (bytes, expected) in [
+            // multiple runs of zeros: only one may be compressed
+            (
+                [0x20, 0x01, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 3],
+                "2001:0:1:0:2::3",
+            ),
+            // trailing zeros
+            (
+                [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "2001:db8::",
+            ),
+            // leading zeros
+            ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], "::1"),
+            // all zeros
+            ([0; 16], "::"),
+            // a lone zero group is not compressed
+            (
+                [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+                "2001:db8:0:1:1:1:1:1",
+            ),
+        ] {
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    GeneralName::IpAddress(untrusted::Input::from(&bytes[..]))
+                ),
+                format!("IpAddress({expected})")
+            );
+            assert!(expected.parse::<core::net::Ipv6Addr>().is_ok());
+        }
 
         assert_eq!(
             format!(
