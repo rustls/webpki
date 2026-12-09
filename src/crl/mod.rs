@@ -1,4 +1,6 @@
+use core::cmp::Ordering;
 use core::fmt::Debug;
+use core::iter;
 
 use pki_types::{SignatureVerificationAlgorithm, UnixTime};
 
@@ -42,6 +44,10 @@ impl<'a> RevocationOptionsBuilder<'a> {
     /// By default revocation checking will *not* fail if the verification time is beyond the time
     /// in the CRL nextUpdate field. This can be customized using the
     /// [RevocationOptionsBuilder::with_expiration_policy] method.
+    ///
+    /// Within each applicable scope (same DER-encoded issuer and issuing distribution point),
+    /// the highest CRL number verified with the path issuer's key takes precedence. If a usable
+    /// CRL at that number lists the certificate, a clean CRL in another scope cannot override it.
     pub fn new(crls: &'a [&'a CertRevocationList<'a>]) -> Result<Self, CrlsRequired> {
         if crls.is_empty() {
             return Err(CrlsRequired(()));
@@ -116,60 +122,149 @@ impl RevocationOptions<'_> {
             return Ok(None);
         }
 
-        let mut best_crl: Option<&CertRevocationList<'_>> = None;
-
-        for crl in self.crls.iter().copied() {
-            if !crl.authoritative(path) {
-                continue;
-            }
-
-            let best_so_far = best_crl.get_or_insert(crl);
-
-            // Now check if `crl` supersedes `best_so_far`.
-            // First, check if the scope is the same
-            if crl.issuer() != best_so_far.issuer()
-                || crl.issuing_distribution_point() != best_so_far.issuing_distribution_point()
+        let serial = path.cert.serial();
+        let mut error: Option<Error> = None;
+        let mut not_revoked = false;
+        for (i, first) in self.crls.iter().copied().enumerate() {
+            // Visit each applicable scope once. Only the caller supplies CRLs, so its
+            // slice bounds the number of issuer and distribution point comparisons.
+            if !first.authoritative(path)
+                || self.crls[..i].iter().any(|crl| {
+                    crl.issuer() == first.issuer()
+                        && crl.issuing_distribution_point() == first.issuing_distribution_point()
+                })
             {
                 continue;
             }
 
-            // Then, check if it has newer CRL number.
-            if crl.crl_number() > best_so_far.crl_number() {
-                best_crl = Some(crl);
+            let scope = crls_in_scope(first, &self.crls[i + 1..]);
+            // Both full and partitioned CRLs can name a distribution point. If the certificate
+            // names none, the CRL's name alone cannot tell us whether it covers the certificate.
+            let revocations_only = path.cert.crl_distribution_points.is_none()
+                && first.issuing_distribution_point().is_some();
+            // Skip signature checks if no CRL in this named scope lists the serial. If any
+            // copy lists it, check the highest authenticated number below to see whether the
+            // issuer signed the listing or superseded it with a newer CRL.
+            if revocations_only
+                && !scope
+                    .clone()
+                    .any(|crl| matches!(crl.find_serial(serial), Ok(Some(_))))
+            {
+                continue;
+            }
+
+            match self.scope_lists_serial(scope, serial, issuer_ku, time, |crl| {
+                crl.verify_signature(supported_sig_algs, issuer_spki, budget)
+            }) {
+                Ok(true) => return Err(Error::CertRevoked),
+                // A verified omission settles this scope, including any failed signatures within
+                // it. A named CRL cannot clear a certificate without distribution points.
+                Ok(false) if revocations_only => continue,
+                Ok(false) => not_revoked = true,
+                Err(err) if err.is_fatal() => return Err(err),
+                Err(err) => {
+                    error = Some(match error {
+                        Some(previous) => previous.most_specific(err),
+                        None => err,
+                    });
+                }
             }
         }
 
-        use UnknownStatusPolicy::*;
-        let crl = match (best_crl, self.status_policy) {
-            (Some(crl), _) => crl,
-            // If the policy allows unknown, return Ok(None) to indicate that the certificate
-            // was not confirmed as CertNotRevoked, but that this isn't an error condition.
-            (None, Allow) => return Ok(None),
-            // Otherwise, this is an error condition based on the provided policy.
-            (None, _) => return Err(Error::UnknownRevocationStatus),
-        };
-
-        // Verify the CRL signature with the issuer SPKI.
-        // TODO(XXX): consider whether we can refactor so this happens once up-front, instead
-        //            of per-lookup.
-        //            https://github.com/rustls/webpki/issues/81
-        crl.verify_signature(supported_sig_algs, issuer_spki, budget)
-            .map_err(crl_signature_err)?;
-
-        if self.expiration_policy == ExpirationPolicy::Enforce {
-            crl.check_expiration(time)?;
-        }
-
-        // Verify that if the issuer has a KeyUsage bitstring it asserts cRLSign.
-        KeyUsageMode::CrlSign.check(issuer_ku)?;
-
-        // Try to find the cert serial in the verified CRL contents.
-        let cert_serial = path.cert.serial.as_slice_less_safe();
-        match crl.find_serial(cert_serial)? {
-            None => Ok(Some(CertNotRevoked::assertion())),
-            Some(_) => Err(Error::CertRevoked),
+        match (not_revoked, error, self.status_policy) {
+            (true, _, _) => Ok(Some(CertNotRevoked::assertion())),
+            (_, Some(err), _) => Err(err),
+            (_, None, UnknownStatusPolicy::Allow) => Ok(None),
+            (_, None, UnknownStatusPolicy::Deny) => Err(Error::UnknownRevocationStatus),
         }
     }
+
+    fn scope_lists_serial<'a>(
+        &self,
+        scope: impl Iterator<Item = &'a CertRevocationList<'a>> + Clone,
+        serial: &[u8],
+        issuer_ku: Option<untrusted::Input<'_>>,
+        time: UnixTime,
+        mut verify_signature: impl FnMut(&CertRevocationList<'_>) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        // Rescanning the caller's CRLs in descending number order avoids allocating a sorted
+        // list. Each number tried costs at least one signature check from the path builder's
+        // shared budget. The caller controls how many CRLs each scan visits.
+        let mut next = scope.clone().map(CertRevocationList::crl_number).max();
+        let mut error: Option<Error> = None;
+        while let Some(current) = next {
+            let mut next_lower = None;
+            let mut authenticated = false;
+            let mut not_revoked = false;
+            let mut lists_serial = |crl: &CertRevocationList<'_>| -> Result<bool, Error> {
+                verify_signature(crl)?;
+                authenticated = true;
+                KeyUsageMode::CrlSign.check(issuer_ku)?;
+                if self.expiration_policy == ExpirationPolicy::Enforce {
+                    crl.check_this_update(time)?;
+                }
+                if crl.find_serial(serial)?.is_some() {
+                    return Ok(true);
+                }
+                if self.expiration_policy == ExpirationPolicy::Enforce {
+                    crl.check_expiration(time)?;
+                }
+                Ok(false)
+            };
+
+            // Check every CRL tied at this number. Remember the largest lower number in
+            // case none of the signatures at the current number verifies.
+            for crl in scope.clone() {
+                let number = crl.crl_number();
+                match number.cmp(&current) {
+                    Ordering::Greater => continue,
+                    Ordering::Equal => (),
+                    Ordering::Less => {
+                        next_lower = next_lower.max(Some(number));
+                        continue;
+                    }
+                }
+                match lists_serial(crl) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => not_revoked = true,
+                    Err(err) if err.is_fatal() => return Err(err),
+                    Err(err) => {
+                        error = Some(match error {
+                            Some(previous) => previous.most_specific(err),
+                            None => err,
+                        });
+                    }
+                }
+            }
+
+            if not_revoked {
+                return Ok(false);
+            }
+            // A signed CRL that fails the time or entry checks still establishes
+            // the issuer's number. An older clean CRL cannot override that failure.
+            if authenticated {
+                break;
+            }
+            next = next_lower;
+        }
+        Err(error.unwrap_or(Error::UnknownRevocationStatus))
+    }
+}
+
+/// Yields `first` and each remaining CRL with the same DER-encoded issuer and issuing
+/// distribution point. CRL numbers can be compared within this scope.
+fn crls_in_scope<'a>(
+    first: &'a CertRevocationList<'a>,
+    remaining: &'a [&CertRevocationList<'a>],
+) -> impl Iterator<Item = &'a CertRevocationList<'a>> + Clone {
+    let issuer = first.issuer();
+    let idp = first.issuing_distribution_point();
+    iter::once(first).chain(
+        remaining
+            .iter()
+            .copied()
+            .filter(move |crl| crl.issuer() == issuer && crl.issuing_distribution_point() == idp),
+    )
 }
 
 // https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3
@@ -250,13 +345,11 @@ pub enum UnknownStatusPolicy {
 /// Describes how to handle the validity period of a CRL (`thisUpdate` and `nextUpdate`)
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum ExpirationPolicy {
-    /// Enforce the CRL `thisUpdate` and `nextUpdate` fields.
+    /// Require a current CRL to establish that a certificate is not revoked.
     ///
-    /// This ensures verification time is not before the time in the `thisUpdate` field,
-    /// and is before the time in the `nextUpdate` field.
-    ///
-    /// Treats an expired CRL as an error condition yielding [`Error::CrlExpired`], and
-    /// a CRL that is not yet valid as an error condition yielding [`Error::CrlNotValidYet`].
+    /// Before `thisUpdate`, the CRL yields [`Error::CrlNotValidYet`].
+    /// At or after `nextUpdate`, it still establishes revocation for a serial it lists.
+    /// If it omits the serial, it yields [`Error::CrlExpired`].
     Enforce,
     /// Ignore the CRL `thisUpdate` and `nextUpdate` fields.
     Ignore,

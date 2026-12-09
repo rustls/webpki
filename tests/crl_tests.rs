@@ -90,6 +90,26 @@ fn parse_delta_crl() {
     assert!(matches!(res, Err(Error::UnsupportedDeltaCrl)));
 }
 
+// An issuing distribution point must contain at least one name in its fullName.
+//
+// Load an empty fullName with both CRL parsers and check for MalformedExtensions.
+#[test]
+fn parse_idp_empty_full_name() {
+    // rcgen requires at least one URI, so it cannot generate an empty fullName.
+    // Regenerate the hand-written fixture with
+    //   ascii2der -i tests/crls/crl.idp.empty_full_name.der.txt -o tests/crls/crl.idp.empty_full_name.der
+    let crl = include_bytes!("crls/crl.idp.empty_full_name.der");
+    assert_eq!(
+        BorrowedCertRevocationList::from_der(crl).err(),
+        Some(Error::MalformedExtensions)
+    );
+    #[cfg(feature = "alloc")]
+    assert_eq!(
+        webpki::OwnedCertRevocationList::from_der(crl).err(),
+        Some(Error::MalformedExtensions)
+    );
+}
+
 #[test]
 fn parse_unknown_crit_ext_crl() {
     // Parsing a CRL with an unknown critical list extension should error.
@@ -216,11 +236,16 @@ fn parse_entry_unknown_crit_ext_crl() {
         assert!(matches!(res, Err(Error::UnsupportedCriticalExtension)));
     }
 
-    // but should error when we try to find a revoked serial due to the entry with the unsupported
-    // critical ext.
+    // The unknown critical extension on serial 2 affects every lookup, including a match
+    // before that entry (1), a match after it (3), and an absent serial (4).
     let crl = CertRevocationList::from(borrowed_crl);
-    let res = crl.find_serial(REVOKED_SERIAL);
-    assert!(matches!(res, Err(Error::UnsupportedCriticalExtension)));
+    for serial in [1, 2, 3, 4] {
+        assert_eq!(
+            crl.find_serial(&[serial]).unwrap_err(),
+            Error::UnsupportedCriticalExtension,
+            "serial {serial}"
+        );
+    }
 }
 
 #[test]
