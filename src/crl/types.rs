@@ -70,8 +70,10 @@ impl CertRevocationList<'_> {
         }
     }
 
-    /// Try to find a revoked certificate in the CRL by DER encoded serial number. This
-    /// may yield an error if the CRL has malformed revoked certificates.
+    /// Try to find a revoked certificate in the CRL by DER encoded serial number.
+    ///
+    /// For a borrowed CRL, a malformed or unsupported entry yields an error even if an earlier
+    /// entry matches the serial number. Owned CRLs validate all entries during construction.
     pub fn find_serial(&self, serial: &[u8]) -> Result<Option<BorrowedRevokedCert<'_>>, Error> {
         match self {
             #[cfg(feature = "alloc")]
@@ -80,22 +82,14 @@ impl CertRevocationList<'_> {
         }
     }
 
-    /// Returns true if the CRL can be considered authoritative for the given certificate.
+    /// Returns whether this CRL can establish revocation for the certificate on this path.
     ///
-    /// A CRL is considered authoritative for a certificate when:
-    ///   * The certificate issuer matches the CRL issuer and,
-    ///     * The certificate has no CRL distribution points, and the CRL has no issuing distribution
-    ///       point extension.
-    ///     * Or, the certificate has no CRL distribution points, but the CRL has an issuing
-    ///       distribution point extension with a scope that includes the certificate.
-    ///     * Or, the certificate has CRL distribution points, and the CRL has an issuing
-    ///       distribution point extension with a scope that includes the certificate, and at least
-    ///       one distribution point full name is a URI type general name that can also be found in
-    ///       the CRL issuing distribution point full name general name sequence.
-    ///     * Or, the certificate has CRL distribution points, and the CRL has no issuing
-    ///       distribution point extension.
+    /// The issuers must match. If the CRL has an issuing distribution point, its scope must
+    /// include the certificate's role. A certificate with CRL distribution points must also
+    /// name a matching URI when the CRL names a partition.
     ///
-    /// In all other circumstances the CRL is not considered authoritative.
+    /// For a certificate without distribution points, a named partition can establish revocation
+    /// only by listing the serial.
     pub(crate) fn authoritative(&self, path: &PathNode<'_>) -> bool {
         // In all cases we require that the authoritative CRL have the same issuer
         // as the certificate. Recall we do not support indirect CRLs.
@@ -143,22 +137,27 @@ impl CertRevocationList<'_> {
         .map_err(crl_signature_err)
     }
 
-    /// Checks `time` against the CRL `thisUpdate` and `nextUpdate` fields.
-    pub(crate) fn check_expiration(&self, time: UnixTime) -> Result<(), Error> {
-        let (this_update, next_update) = match self {
+    pub(crate) fn check_this_update(&self, time: UnixTime) -> Result<(), Error> {
+        let this_update = match self {
             #[cfg(feature = "alloc")]
-            CertRevocationList::Owned(crl) => (crl.this_update, crl.next_update),
-            CertRevocationList::Borrowed(crl) => (crl.this_update, crl.next_update),
+            CertRevocationList::Owned(crl) => crl.this_update,
+            CertRevocationList::Borrowed(crl) => crl.this_update,
         };
-
         if time < this_update {
             return Err(Error::CrlNotValidYet { time, this_update });
         }
+        Ok(())
+    }
 
+    pub(crate) fn check_expiration(&self, time: UnixTime) -> Result<(), Error> {
+        let next_update = match self {
+            #[cfg(feature = "alloc")]
+            CertRevocationList::Owned(crl) => crl.next_update,
+            CertRevocationList::Borrowed(crl) => crl.next_update,
+        };
         if time >= next_update {
             return Err(Error::CrlExpired { time, next_update });
         }
-
         Ok(())
     }
 
@@ -182,14 +181,15 @@ pub(crate) struct CrlNumber<'a> {
     value: &'a [u8],
 }
 
+impl Ord for CrlNumber<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.value.len(), self.value).cmp(&(other.value.len(), other.value))
+    }
+}
+
 impl PartialOrd for CrlNumber<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(
-            self.value
-                .len()
-                .cmp(&other.value.len())
-                .then_with(|| self.value.cmp(other.value)),
-        )
+        Some(self.cmp(other))
     }
 }
 
@@ -225,6 +225,8 @@ impl OwnedCertRevocationList {
     ///   * CRLs missing the next update field.
     ///   * CRLs missing certificate revocation list extensions.
     ///   * Delta CRLs.
+    ///   * CRLs with an issuing distribution point whose full name is empty or contains a
+    ///     non-URI name.
     ///   * CRLs larger than (2^32)-1 bytes in size.
     ///
     /// See [BorrowedCertRevocationList::from_der] for more details.
@@ -278,6 +280,8 @@ impl<'a> BorrowedCertRevocationList<'a> {
     ///   * CRLs missing the next update field.
     ///   * CRLs missing certificate revocation list extensions.
     ///   * Delta CRLs.
+    ///   * CRLs with an issuing distribution point whose full name is empty or contains a
+    ///     non-URI name.
     ///   * CRLs larger than (2^32)-1 bytes in size.
     ///
     /// [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
@@ -362,14 +366,15 @@ impl<'a> BorrowedCertRevocationList<'a> {
     }
 
     fn find_serial(&self, serial: &[u8]) -> Result<Option<BorrowedRevokedCert<'_>>, Error> {
+        let mut found = None;
         for revoked_cert_result in self {
             let revoked_cert = revoked_cert_result?;
-            if revoked_cert.serial_number.eq(serial) {
-                return Ok(Some(revoked_cert));
+            if found.is_none() && revoked_cert.serial_number == serial {
+                found = Some(revoked_cert);
             }
         }
 
-        Ok(None)
+        Ok(found)
     }
 }
 
@@ -381,6 +386,8 @@ impl<'a> FromDer<'a> for BorrowedCertRevocationList<'a> {
     ///   * CRLs missing the next update field.
     ///   * CRLs missing certificate revocation list extensions.
     ///   * Delta CRLs.
+    ///   * CRLs with an issuing distribution point whose full name is empty or contains a
+    ///     non-URI name.
     ///   * CRLs larger than (2^32)-1 bytes in size.
     ///
     /// [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
@@ -636,14 +643,27 @@ impl<'a> IssuingDistributionPoint<'a> {
             return Err(Error::UnsupportedRevocationReasonsPartitioning);
         }
 
-        // We require a distribution point, and it must be a full name.
-        use DistributionPointName::*;
-        match result.names() {
-            Ok(Some(FullName(_))) => Ok(result),
-            Ok(Some(NameRelativeToCrlIssuer)) | Ok(None) => {
-                Err(Error::UnsupportedCrlIssuingDistributionPoint)
+        let Some(DistributionPointName::FullName(names)) =
+            result.names().map_err(|_| Error::MalformedExtensions)?
+        else {
+            return Err(Error::UnsupportedCrlIssuingDistributionPoint);
+        };
+
+        let mut has_uri = false;
+        let mut has_non_uri = false;
+        for name in names {
+            match name {
+                Ok(GeneralName::UniformResourceIdentifier(_)) => has_uri = true,
+                // Finish decoding so a later malformed name still gets reported.
+                Ok(_) => has_non_uri = true,
+                Err(_) => return Err(Error::MalformedExtensions),
             }
-            Err(_) => Err(Error::MalformedExtensions),
+        }
+
+        match (has_uri, has_non_uri) {
+            (_, true) => Err(Error::UnsupportedCrlIssuingDistributionPoint),
+            (true, false) => Ok(result),
+            (false, false) => Err(Error::MalformedExtensions), // GeneralNames is SIZE (1..MAX).
         }
     }
 
@@ -687,8 +707,7 @@ impl<'a> IssuingDistributionPoint<'a> {
         }
 
         let Some(cert_dps) = node.cert.crl_distribution_points() else {
-            // If the certificate has no distribution points, then the CRL can be authoritative
-            // based on the issuer matching and the scope including the cert.
+            // A partition can still revoke a certificate that omits distribution points.
             return true;
         };
 
@@ -1377,12 +1396,12 @@ mod tests {
 
         let time = UnixTime::since_unix_epoch(Duration::from_secs(this_update.as_secs() - 1));
         assert_eq!(
-            crl.check_expiration(time),
+            crl.check_this_update(time),
             Err(Error::CrlNotValidYet { time, this_update })
         );
 
         // Exactly at thisUpdate is valid.
-        assert_eq!(crl.check_expiration(this_update), Ok(()));
+        assert_eq!(crl.check_this_update(this_update), Ok(()));
     }
 
     #[test]

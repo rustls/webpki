@@ -569,6 +569,50 @@ fn int_revoked_no_ku_chain_depth() {
     );
 }
 
+// A superseded intermediate must not prevent validation through its replacement.
+//
+// Issue a second certificate for the same key and revoke only the original serial. Try both
+// candidate orders, then check that the original alone fails.
+#[test]
+fn path_builds_past_revoked_intermediate() {
+    let chain = CertChain::with_crl_key_usage("revoked_intermediate");
+    let mut params = chain.int_a.params.clone();
+    params.serial_number = Some(SerialNumber::from(2));
+    let sibling = params
+        .signed_by(chain.int_a.issuer.key(), &chain.int_b.issuer)
+        .unwrap();
+
+    let leaf_crl = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    let mut issuer_crl = crl_params(chain.int_a.serial.clone(), None, None);
+    issuer_crl.revoked_certs[0].reason_code = Some(RevocationReason::Superseded);
+    let issuer_crl = issuer_crl.signed_by(&chain.int_b.issuer).unwrap();
+    let crls = [&leaf_crl, issuer_crl.der()]
+        .map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
+    let crls = crls.each_ref();
+    let revoked = chain.int_a.issuer.der().as_ref();
+    let sibling = sibling.der().as_ref();
+
+    for policy in [UnknownStatusPolicy::Allow, UnknownStatusPolicy::Deny] {
+        let options = RevocationOptionsBuilder::new(&crls)
+            .unwrap()
+            .with_status_policy(policy)
+            .build();
+        let check = |intermediates: &[&[u8]]| {
+            check_cert(
+                chain.ee_cert.der(),
+                intermediates,
+                chain.int_b.issuer.der(),
+                Some(options),
+            )
+        };
+        assert_eq!(check(&[revoked]), Err(webpki::Error::CertRevoked));
+        assert_eq!(check(&[revoked, sibling]), Ok(()));
+        assert_eq!(check(&[sibling, revoked]), Ok(()));
+    }
+}
+
 #[test]
 fn int_revoked_crl_ku_chain_depth() {
     let chain = CertChain::with_crl_key_usage("ku_chain");
@@ -625,13 +669,14 @@ fn ee_revoked_topbit_serial() {
     );
 }
 
-// Chain with no CRL distribution points in certs, but CRL has an IDP.
-// CRL should still be considered relevant because certs have no DP.
+// An issuing distribution point can name more than one URI.
+//
+// Load a CRL with two URIs in its fullName using both the borrowed and owned parsers.
 #[test]
-fn ee_no_dp_crl_idp() {
-    let chain = CertChain::no_key_usages("no_ku_chain");
-    let ee_crl = chain.int_a.generate_crl(
-        SerialNumber::from(0xFFFF),
+fn parse_idp_uri_full_names() {
+    let chain = CertChain::no_key_usages("idp_full_names");
+    let crl = chain.int_a.generate_crl(
+        chain.ee_serial.clone(),
         Some(CrlIssuingDistributionPoint {
             distribution_point: CrlDistributionPoint {
                 uris: VALID_CRL_DP_URIS.iter().map(|s| s.to_string()).collect(),
@@ -640,24 +685,228 @@ fn ee_no_dp_crl_idp() {
         }),
         None,
     );
+    assert!(BorrowedCertRevocationList::from_der(&crl).is_ok());
+    #[cfg(feature = "alloc")]
+    assert!(OwnedCertRevocationList::from_der(&crl).is_ok());
+}
 
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(&ee_crl).unwrap(),
-    )];
+// Loading a CRL must decode every name in its issuing distribution point.
+//
+// Place truncated and unsupported names before and after a URI. Both parsers must report the
+// malformed or unsupported name regardless of its position.
+#[test]
+fn parse_idp_invalid_full_names() {
+    let chain = CertChain::no_key_usages("idp_full_names");
+    let uri: &[u8] = &der_tlv(Tag::Uri, b"http://a/crl");
+    let dns: &[u8] = &der_tlv(Tag::DnsName, b"example.com");
+    let directory: &[u8] = &build_directory_name("example.com");
+    // The URI claims more bytes than remain in any of the full names below.
+    let truncated: &[u8] = &[Tag::Uri as u8, 127];
+    let malformed = Some(webpki::Error::MalformedExtensions);
+    let unsupported = Some(webpki::Error::UnsupportedCrlIssuingDistributionPoint);
 
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
+    for (case, names, expected) in [
+        ("truncated then URI", &[truncated, uri][..], &malformed),
+        ("URI then truncated", &[uri, truncated], &malformed),
+        ("DNS only", &[dns][..], &unsupported),
+        ("DNS then URI", &[dns, uri], &unsupported),
+        ("URI then DNS", &[uri, dns], &unsupported),
+        ("directoryName then URI", &[directory, uri], &unsupported),
+        ("URI then directoryName", &[uri, directory], &unsupported),
+        ("DNS then truncated", &[dns, truncated], &malformed),
+    ] {
+        let crl = crl_with_idp_names(&chain, names);
+        assert_eq!(
+            &BorrowedCertRevocationList::from_der(&crl).err(),
+            expected,
+            "{case}"
+        );
+        #[cfg(feature = "alloc")]
+        assert_eq!(
+            &OwnedCertRevocationList::from_der(&crl).err(),
+            expected,
+            "{case}"
+        );
+    }
+}
 
-    assert_eq!(
-        check_cert(
-            chain.ee_cert.der(),
-            &chain.intermediates(),
-            chain.root.der(),
-            Some(revocation),
-        ),
-        Ok(())
+fn crl_with_idp_names(chain: &CertChain, names: &[&[u8]]) -> Vec<u8> {
+    // rcgen can only encode URI names. Reserve the same number of bytes with one URI
+    // and replace its DER for these parsing tests. CRL loading does not verify signatures.
+    let names = names.concat();
+    let placeholder = "x".repeat(names.len() - 2);
+    let encoded_uri = der_tlv(Tag::Uri, placeholder.as_bytes());
+    let mut crl = chain
+        .int_a
+        .generate_crl(chain.ee_serial.clone(), Some(idp(&placeholder)), None)
+        .to_vec();
+    let offset = crl
+        .windows(encoded_uri.len())
+        .position(|part| part == encoded_uri)
+        .unwrap();
+    crl[offset..offset + encoded_uri.len()].copy_from_slice(&names);
+    crl
+}
+
+// A partition can revoke a leaf that omits CRL distribution points.
+//
+// Check a listing and an omission from the partition, alone and with a clean issuer-wide CRL. Only
+// the issuer-wide CRL can establish a clean status for this leaf.
+#[test]
+fn ee_no_dp_crl_idp() {
+    let chain = CertChain::no_key_usages("no_dp");
+    let partition = |serial| chain.int_a.generate_crl(serial, Some(matching_idp()), None);
+    let clean = partition(SerialNumber::from(0xFFFF));
+    let revoked = partition(chain.ee_serial.clone());
+    let issuer_wide = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    let policy = ExpirationPolicy::Enforce;
+
+    assert_crls(
+        &chain,
+        [&clean],
+        policy,
+        Err(webpki::Error::UnknownRevocationStatus),
+    );
+    assert_crls(&chain, [&revoked], policy, Err(webpki::Error::CertRevoked));
+    assert_crls(&chain, [&issuer_wide, &clean], policy, Ok(()));
+    assert_crls(
+        &chain,
+        [&issuer_wide, &revoked],
+        policy,
+        Err(webpki::Error::CertRevoked),
+    );
+}
+
+// A partition can also revoke an intermediate that omits CRL distribution points.
+//
+// Use a clean issuer-wide CRL for the leaf so either unknown-status policy reaches the
+// intermediate. List the intermediate in its issuer's partition.
+#[test]
+fn int_no_dp_crl_idp() {
+    let chain = CertChain::no_key_usages("int_no_dp");
+    let ee_clean = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    let int_revoked =
+        chain
+            .int_b
+            .generate_crl(chain.int_a.serial.clone(), Some(matching_idp()), None);
+    let crls = [&ee_clean, &int_revoked]
+        .map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
+    let crls = crls.each_ref();
+    for policy in [UnknownStatusPolicy::Deny, UnknownStatusPolicy::Allow] {
+        let revocation = RevocationOptionsBuilder::new(&crls)
+            .unwrap()
+            .with_status_policy(policy)
+            .build();
+        assert_eq!(
+            check_cert(
+                chain.ee_cert.der(),
+                &[chain.int_a.issuer.der()],
+                chain.int_b.issuer.der(),
+                Some(revocation),
+            ),
+            Err(webpki::Error::CertRevoked),
+        );
+    }
+}
+
+// A newer signed omission supersedes an older listing in the same partition.
+//
+// For a leaf without distribution points, list the serial at number 10 and omit it at 11. Add a
+// wrong-key CRL to check how signature errors are handled inside and outside that scope.
+#[test]
+fn ee_no_dp_partition_uses_highest_authenticated_number() {
+    let chain = CertChain::no_key_usages("no_dp_number");
+    let partition = |serial, number| {
+        chain.int_a.generate_crl_with_updates_and_number(
+            serial,
+            Some(matching_idp()),
+            NOT_BEFORE_SECS,
+            NOT_AFTER_SECS,
+            number,
+        )
+    };
+    let listing = partition(chain.ee_serial.clone(), 10);
+    let omission = partition(SerialNumber::from(0xFFFF), 11);
+    let policy = ExpirationPolicy::Enforce;
+    assert_crls(
+        &chain,
+        [&listing, &omission],
+        policy,
+        Err(webpki::Error::UnknownRevocationStatus),
+    );
+
+    let other = CertChain::no_key_usages("no_dp_number");
+    let wrong_key = other
+        .int_a
+        .generate_crl(chain.ee_serial.clone(), Some(matching_idp()), None);
+    // The authenticated omission at 11 supersedes the listing at 10 and disposes of a
+    // signature error at 1234 in this partition.
+    assert_crls(
+        &chain,
+        [&listing, &omission, &wrong_key],
+        policy,
+        Err(webpki::Error::UnknownRevocationStatus),
+    );
+    // An error from another scope still applies.
+    let wrong_issuer_wide = other
+        .int_a
+        .generate_crl(chain.ee_serial.clone(), None, None);
+    assert_crls(
+        &chain,
+        [&omission, &listing, &wrong_issuer_wide],
+        policy,
+        Err(webpki::Error::InvalidCrlSignatureForPublicKey),
+    );
+}
+
+// A partition listing must verify with the leaf issuer's key.
+//
+// Sign the listing with a different key under the same issuer name. Check the signature error alone
+// and the leaf's status when a clean issuer-wide CRL is also available.
+#[test]
+fn ee_no_dp_partition_listing_requires_issuer_signature() {
+    let chain = CertChain::no_key_usages("no_dp_signature");
+    let other = CertChain::no_key_usages("no_dp_signature");
+    let wrong_key = other
+        .int_a
+        .generate_crl(chain.ee_serial.clone(), Some(matching_idp()), None);
+    let policy = ExpirationPolicy::Enforce;
+    assert_crls(
+        &chain,
+        [&wrong_key],
+        policy,
+        Err(webpki::Error::InvalidCrlSignatureForPublicKey),
+    );
+
+    let clean = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    assert_crls(&chain, [&wrong_key, &clean], policy, Ok(()));
+}
+
+// Irrelevant partitions must not exhaust the signature budget.
+//
+// Supply 150 named partitions that all omit a leaf without distribution points. Check that the
+// result follows the unknown-status policy.
+#[test]
+fn ee_no_dp_many_partitions() {
+    let chain = CertChain::no_key_usages("no_dp_many_partitions");
+    let partitions: [_; 150] = core::array::from_fn(|i| {
+        chain.int_a.generate_crl(
+            SerialNumber::from(0xFFFF),
+            Some(idp(&format!("http://example.com/{i}.crl"))),
+            None,
+        )
+    });
+    assert_crls(
+        &chain,
+        partitions.each_ref(),
+        ExpirationPolicy::Enforce,
+        Err(webpki::Error::UnknownRevocationStatus),
     );
 }
 
@@ -808,123 +1057,44 @@ fn ee_dp_idp_match() {
     );
 }
 
-// Chain with indirect CRL distribution point in certs.
-// CRL is not indirect, so should not be considered relevant.
+// The certificate names an indirect CRL issuer alongside matching distribution point URIs.
 #[test]
 fn ee_indirect_dp_unknown_status() {
-    let ee = include_bytes!("client_auth_revocation/indirect_dp_chain.ee.der");
-    let intermediates = &[
-        include_bytes!("client_auth_revocation/indirect_dp_chain.int.a.ca.der").as_slice(),
-        include_bytes!("client_auth_revocation/indirect_dp_chain.int.b.ca.der").as_slice(),
-    ];
-    let ca = include_bytes!("client_auth_revocation/indirect_dp_chain.root.ca.der");
-
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(
-            include_bytes!("client_auth_revocation/ee_indirect_dp_unknown_status.crl.der")
-                .as_slice(),
-        )
-        .unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
-
-    assert_eq!(
-        check_cert(ee, intermediates, ca, Some(revocation)),
-        Err(webpki::Error::UnknownRevocationStatus)
-    );
+    assert_unknown_status_for_dp(include_bytes!("client_auth_revocation/indirect_dp.der"));
 }
 
-// Chain with reason-sharded CRL distribution point in certs.
-// CRL is not reason-sharded, so should not be considered relevant.
+// The certificate limits a matching distribution point to the keyCompromise reason.
 #[test]
 fn ee_reasons_dp_unknown_status() {
-    let ee = include_bytes!("client_auth_revocation/reasons_dp_chain.ee.der");
-    let intermediates = &[
-        include_bytes!("client_auth_revocation/reasons_dp_chain.int.a.ca.der").as_slice(),
-        include_bytes!("client_auth_revocation/reasons_dp_chain.int.b.ca.der").as_slice(),
-    ];
-    let ca = include_bytes!("client_auth_revocation/reasons_dp_chain.root.ca.der");
-
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(
-            include_bytes!("client_auth_revocation/ee_reasons_dp_unknown_status.crl.der")
-                .as_slice(),
-        )
-        .unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
-
-    assert_eq!(
-        check_cert(ee, intermediates, ca, Some(revocation)),
-        Err(webpki::Error::UnknownRevocationStatus)
-    );
+    assert_unknown_status_for_dp(include_bytes!("client_auth_revocation/reasons_dp.der"));
 }
 
-// Chain with relative-name CRL distribution point in certs (no full_name).
-// CRL has full_name IDP, so should not be considered relevant.
+// The certificate uses a relative name where the CRL uses a fullName.
 #[test]
 fn ee_nofullname_dp_unknown_status() {
-    let ee = include_bytes!("client_auth_revocation/nofullname_dp_chain.ee.der");
-    let intermediates = &[
-        include_bytes!("client_auth_revocation/nofullname_dp_chain.int.a.ca.der").as_slice(),
-        include_bytes!("client_auth_revocation/nofullname_dp_chain.int.b.ca.der").as_slice(),
-    ];
-    let ca = include_bytes!("client_auth_revocation/nofullname_dp_chain.root.ca.der");
-
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(
-            include_bytes!("client_auth_revocation/ee_nofullname_dp_unknown_status.crl.der")
-                .as_slice(),
-        )
-        .unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
-
-    assert_eq!(
-        check_cert(ee, intermediates, ca, Some(revocation)),
-        Err(webpki::Error::UnknownRevocationStatus)
-    );
+    assert_unknown_status_for_dp(include_bytes!("client_auth_revocation/nofullname_dp.der"));
 }
 
-// Chain with invalid CRL distribution point in certs (no full_name, no crl_issuer).
-// Cannot match any CRL, so should result in unknown revocation status.
-#[test]
-fn ee_dp_invalid() {
-    let ee = include_bytes!("client_auth_revocation/invalid_dp_chain.ee.der");
-    let intermediates = &[
-        include_bytes!("client_auth_revocation/invalid_dp_chain.int.a.ca.der").as_slice(),
-        include_bytes!("client_auth_revocation/invalid_dp_chain.int.b.ca.der").as_slice(),
-    ];
-    let ca = include_bytes!("client_auth_revocation/invalid_dp_chain.root.ca.der");
+fn assert_unknown_status_for_dp(cert_dps: &[u8]) {
+    let chain = CertChain::no_key_usages("unknown_dp_status");
+    let (ee, ee_serial) = chain.generate_ee_with_custom_crl_dps(cert_dps.to_vec());
 
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(
-            include_bytes!("client_auth_revocation/ee_dp_invalid.crl.der").as_slice(),
-        )
-        .unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
-        .unwrap()
-        .with_depth(RevocationCheckDepth::EndEntity)
-        .build();
-
-    assert_eq!(
-        check_cert(ee, intermediates, ca, Some(revocation)),
-        Err(webpki::Error::UnknownRevocationStatus)
-    );
+    // An inapplicable CRL can't establish a clean or revoked status.
+    for revoked_serial in [SerialNumber::from(0xFFFF), ee_serial] {
+        let idp = CrlIssuingDistributionPoint {
+            distribution_point: CrlDistributionPoint {
+                uris: VALID_CERT_CRL_DP_URIS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            },
+            scope: None,
+        };
+        assert_eq!(
+            check_ee_revocation(&chain, &ee, revoked_serial, idp),
+            Err(webpki::Error::UnknownRevocationStatus)
+        );
+    }
 }
 
 // Use an expired CRL but don't enforce expiration policy (default is to ignore).
@@ -958,37 +1128,75 @@ fn expired_crl_ignore_expiration() {
     );
 }
 
+// A signed listing still establishes revocation after nextUpdate.
+//
+// Enforce expiration on the only CRL and check that the listed leaf yields CertRevoked.
 #[test]
 fn ee_revoked_expired_crl() {
     let chain = CertChain::no_key_usages("no_ku_chain");
-    // Use a next_update that's after this_update but before verification time
-    // to create an expired CRL. Verification time is 0x1FED_F00D.
-    let expired_next_update = 0x1FED_F00D - 1;
-    let ee_revoked_crl =
+    assert_eq!(
+        check_crl_validity(
+            &chain,
+            chain.ee_serial.clone(),
+            NOT_BEFORE_SECS,
+            0x1FED_F00D - 1
+        ),
+        Err(webpki::Error::CertRevoked)
+    );
+}
+
+// An expired CRL cannot establish a clean status under Enforce.
+//
+// Use a CRL that lists a different serial and check that the leaf yields CrlExpired.
+#[test]
+fn ee_not_revoked_expired_crl() {
+    let chain = CertChain::no_key_usages("no_ku_chain");
+    assert!(matches!(
+        check_crl_validity(
+            &chain,
+            SerialNumber::from(0xFFFF),
+            NOT_BEFORE_SECS,
+            0x1FED_F00D - 1
+        ),
+        Err(webpki::Error::CrlExpired { .. })
+    ));
+}
+
+#[test]
+fn ee_crl_not_valid_yet() {
+    let chain = CertChain::no_key_usages("no_ku_chain");
+    for serial in [chain.ee_serial.clone(), SerialNumber::from(0xFFFF)] {
+        assert!(matches!(
+            check_crl_validity(&chain, serial, 0x1FED_F00D + 1, NOT_AFTER_SECS),
+            Err(webpki::Error::CrlNotValidYet { .. })
+        ));
+    }
+}
+
+fn check_crl_validity(
+    chain: &CertChain,
+    serial: SerialNumber,
+    this_update: u64,
+    next_update: u64,
+) -> Result<(), webpki::Error> {
+    let crl =
         chain
             .int_a
-            .generate_crl(chain.ee_serial.clone(), None, Some(expired_next_update));
-
-    let crls = &[&CertRevocationList::Borrowed(
-        BorrowedCertRevocationList::from_der(&ee_revoked_crl).unwrap(),
-    )];
-
-    let revocation = RevocationOptionsBuilder::new(crls)
+            .generate_crl_with_updates_and_number(serial, None, this_update, next_update, 1);
+    let crls = [&BorrowedCertRevocationList::from_der(&crl).unwrap().into()];
+    let revocation = RevocationOptionsBuilder::new(&crls)
         .unwrap()
         .with_depth(RevocationCheckDepth::EndEntity)
         .with_status_policy(UnknownStatusPolicy::Allow)
         .with_expiration_policy(ExpirationPolicy::Enforce)
         .build();
 
-    assert!(matches!(
-        check_cert(
-            chain.ee_cert.der(),
-            &chain.intermediates(),
-            chain.root.der(),
-            Some(revocation),
-        ),
-        Err(webpki::Error::CrlExpired { .. })
-    ));
+    check_cert(
+        chain.ee_cert.der(),
+        &chain.intermediates(),
+        chain.root.der(),
+        Some(revocation),
+    )
 }
 
 #[test]
@@ -1077,6 +1285,360 @@ fn expired_crl_does_not_shadow_newer_revocation_when_ignoring_expiration() {
         ),
         Err(webpki::Error::CertRevoked)
     );
+}
+
+// Only a CRL signed by the path issuer can establish the leaf's status.
+//
+// Give two issuers the same subject and their leaves the same serial. Have one issuer revoke its
+// leaf and swap which issuer signs the higher CRL number.
+#[test]
+fn same_scope_wrong_key_falls_back_to_issuer_signed_crl() {
+    let a = CertChain::with_crl_key_usage("same_scope_wrong_key");
+    let b = CertChain::with_crl_key_usage("same_scope_wrong_key");
+    for (clean_number, revoked_number) in [(10, 11), (11, 10)] {
+        let clean = a.int_a.generate_crl_with_updates_and_number(
+            SerialNumber::from(0xFFFF),
+            None,
+            NOT_BEFORE_SECS + clean_number,
+            NOT_AFTER_SECS,
+            clean_number,
+        );
+        let revoked = b.int_a.generate_crl_with_updates_and_number(
+            b.ee_serial.clone(),
+            None,
+            NOT_BEFORE_SECS + revoked_number,
+            NOT_AFTER_SECS,
+            revoked_number,
+        );
+        let crls = [&clean, &revoked];
+        assert_crls(&a, crls, ExpirationPolicy::Enforce, Ok(()));
+        assert_crls(
+            &b,
+            crls,
+            ExpirationPolicy::Enforce,
+            Err(webpki::Error::CertRevoked),
+        );
+        assert_crls(
+            &a,
+            [&revoked],
+            ExpirationPolicy::Enforce,
+            Err(webpki::Error::InvalidCrlSignatureForPublicKey),
+        );
+    }
+}
+
+// An expired CRL still establishes the issuer's CRL number.
+//
+// Pair an older clean CRL with an expired higher number that lists or omits the leaf. Check both
+// expiration policies and what happens when two CRLs share the higher number.
+#[test]
+fn same_scope_authenticated_higher_number_is_expired() {
+    let chain = CertChain::no_key_usages("same_scope_expired");
+    let current = chain.int_a.generate_crl_with_updates_and_number(
+        SerialNumber::from(0xFFFF),
+        None,
+        NOT_BEFORE_SECS,
+        NOT_AFTER_SECS,
+        10,
+    );
+    let expired = |serial| {
+        chain.int_a.generate_crl_with_updates_and_number(
+            serial,
+            None,
+            NOT_BEFORE_SECS + 1,
+            NOT_BEFORE_SECS + 2,
+            1234,
+        )
+    };
+    let expired_clean = expired(SerialNumber::from(0xFFFF));
+    let expired_revoked = expired(chain.ee_serial.clone());
+    let expiration_error = webpki::Error::CrlExpired {
+        time: UnixTime::since_unix_epoch(Duration::from_secs(0x1FED_F00D)),
+        next_update: UnixTime::since_unix_epoch(Duration::from_secs(NOT_BEFORE_SECS + 2)),
+    };
+    assert_crls(
+        &chain,
+        [&current, &expired_clean],
+        ExpirationPolicy::Enforce,
+        Err(expiration_error.clone()),
+    );
+    assert_crls(
+        &chain,
+        [&current, &expired_clean],
+        ExpirationPolicy::Ignore,
+        Ok(()),
+    );
+
+    // Both failures have the same CRL number. The expiration error outranks the signature error.
+    let wrong_key = chain.int_a.generate_crl_bad_sig(chain.ee_serial.clone());
+    assert_crls(
+        &chain,
+        [&wrong_key, &expired_clean],
+        ExpirationPolicy::Enforce,
+        Err(expiration_error),
+    );
+
+    // A usable CRL with the same number can still establish the status.
+    let current_tie = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), None, None);
+    assert_crls(
+        &chain,
+        [&current_tie, &expired_clean],
+        ExpirationPolicy::Enforce,
+        Ok(()),
+    );
+    for policy in [ExpirationPolicy::Ignore, ExpirationPolicy::Enforce] {
+        for clean in [&current, &current_tie] {
+            assert_crls(
+                &chain,
+                [clean, &expired_revoked],
+                policy,
+                Err(webpki::Error::CertRevoked),
+            );
+        }
+    }
+}
+
+// An unreadable entry in a signed CRL prevents fallback to an older clean CRL.
+//
+// Sign a higher-numbered CRL with a revocation date before the Unix epoch. Owned construction and
+// borrowed lookup must both report BadDerTime.
+#[test]
+fn same_scope_authenticated_higher_number_has_unusable_entries() {
+    let chain = CertChain::no_key_usages("same_scope_bad_entry");
+    let clean = chain.int_a.generate_crl_with_updates_and_number(
+        SerialNumber::from(0xFFFF),
+        None,
+        NOT_BEFORE_SECS,
+        NOT_AFTER_SECS,
+        10,
+    );
+    let mut newer = crl_params(chain.ee_serial.clone(), None, None);
+    // webpki cannot represent an entry's revocation date before the Unix epoch.
+    newer.revoked_certs[0].revocation_time = date_time_ymd(1969, 12, 31);
+    let newer = newer.signed_by(&chain.int_a.issuer).unwrap();
+    #[cfg(feature = "alloc")]
+    assert_eq!(
+        OwnedCertRevocationList::from_der(newer.der()).unwrap_err(),
+        webpki::Error::BadDerTime
+    );
+
+    let borrowed =
+        [&clean, newer.der()].map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
+    assert_parsed_crls(
+        &chain,
+        borrowed,
+        ExpirationPolicy::Ignore,
+        Err(webpki::Error::BadDerTime),
+    );
+}
+
+// Within one scope, the highest authenticated CRL number determines revocation.
+//
+// Give clean and revoking CRLs the same update times. Vary their numbers, including a tie, and
+// check that a higher number signed with the wrong key cannot override them.
+#[test]
+fn same_scope_newest_authenticated_crl_wins() {
+    let chain = CertChain::no_key_usages("same_scope_usable");
+    let crl = |serial, number| {
+        chain.int_a.generate_crl_with_updates_and_number(
+            serial,
+            None,
+            NOT_BEFORE_SECS,
+            NOT_AFTER_SECS,
+            number,
+        )
+    };
+    let clean = crl(SerialNumber::from(0xFFFF), 11);
+    assert_crls(&chain, [&clean, &clean], ExpirationPolicy::Enforce, Ok(()));
+    for (number, expected) in [
+        (10, Ok(())),
+        (12, Err(webpki::Error::CertRevoked)),
+        // The CA misissued two different complete CRLs with the same number and scope.
+        (11, Err(webpki::Error::CertRevoked)),
+    ] {
+        let revoked = crl(chain.ee_serial.clone(), number);
+        assert_crls(
+            &chain,
+            [&clean, &revoked],
+            ExpirationPolicy::Enforce,
+            expected,
+        );
+    }
+    // After the highest number fails authentication, 12 still supersedes 11.
+    let wrong_key = chain.int_a.generate_crl_bad_sig(chain.ee_serial.clone());
+    let revoked = crl(chain.ee_serial.clone(), 12);
+    assert_crls(
+        &chain,
+        [&clean, &wrong_key, &revoked],
+        ExpirationPolicy::Enforce,
+        Err(webpki::Error::CertRevoked),
+    );
+}
+
+// A revocation in either applicable scope must reject the leaf.
+//
+// Pair a lower-numbered listing with a higher-numbered clean CRL. Swap which scope lists the leaf
+// and vary the other scope's URI, mirrors, or certificate role restriction.
+#[test]
+fn distinct_scopes_revocation_in_either_scope_wins() {
+    let second_uri = "http://example.com/second.crl";
+    let chain = CertChain::with_cert_dps(
+        "distinct_scopes",
+        [MATCHING_URI, second_uri]
+            .map(|uri| CrlDistributionPoint {
+                uris: vec![uri.into()],
+            })
+            .into(),
+    );
+    let mut mirrors = matching_idp();
+    mirrors
+        .distribution_point
+        .uris
+        .push("http://mirror.example.com/valid.crl".into());
+    let mut leaf_only = matching_idp();
+    leaf_only.scope = Some(rcgen::CrlScope::UserCertsOnly);
+
+    for other in [None, Some(idp(second_uri)), Some(mirrors), Some(leaf_only)] {
+        for (clean_scope, revoked_scope) in [
+            (other.clone(), Some(matching_idp())),
+            (Some(matching_idp()), other),
+        ] {
+            let clean = chain.int_a.generate_crl_with_updates_and_number(
+                SerialNumber::from(0xFFFF),
+                clean_scope,
+                NOT_BEFORE_SECS,
+                NOT_AFTER_SECS,
+                10,
+            );
+            let revoked = chain.int_a.generate_crl_with_updates_and_number(
+                chain.ee_serial.clone(),
+                revoked_scope,
+                NOT_BEFORE_SECS,
+                NOT_AFTER_SECS,
+                1,
+            );
+            assert_crls(
+                &chain,
+                [&clean, &revoked],
+                ExpirationPolicy::Enforce,
+                Err(webpki::Error::CertRevoked),
+            );
+        }
+    }
+}
+
+// A current clean partition cannot override an expired issuer-wide listing.
+//
+// Keep the partition fixed and vary whether the expired CRL lists the leaf. Check both expiration
+// policies and both input orders.
+#[test]
+fn distinct_scopes_expired_issuer_wide_and_current_partition() {
+    let chain = CertChain::with_crl_dps("expired_issuer_wide", vec![MATCHING_URI.into()]);
+    let clean_partition =
+        chain
+            .int_a
+            .generate_crl(SerialNumber::from(0xFFFF), Some(matching_idp()), None);
+    for (serial, expected) in [
+        (chain.ee_serial.clone(), Err(webpki::Error::CertRevoked)),
+        (SerialNumber::from(0xFFFF), Ok(())),
+    ] {
+        let expired = chain
+            .int_a
+            .generate_crl(serial, None, Some(NOT_BEFORE_SECS + 1));
+        for policy in [ExpirationPolicy::Enforce, ExpirationPolicy::Ignore] {
+            assert_crls(
+                &chain,
+                [&expired, &clean_partition],
+                policy,
+                expected.clone(),
+            );
+        }
+    }
+}
+
+// A usable scope can establish status when another scope fails.
+//
+// Pair a wrong-key CRL with a clean partition, then expire the partition. When both scopes fail,
+// the expiration error should take precedence over the signature error.
+#[test]
+fn distinct_scopes_clean_or_most_specific_error() {
+    let chain = CertChain::with_crl_dps("clean_or_error", vec![MATCHING_URI.into()]);
+    let wrong_key = chain.int_a.generate_crl_bad_sig(chain.ee_serial.clone());
+    let clean = chain
+        .int_a
+        .generate_crl(SerialNumber::from(0xFFFF), Some(matching_idp()), None);
+    assert_crls(
+        &chain,
+        [&wrong_key, &clean],
+        ExpirationPolicy::Enforce,
+        Ok(()),
+    );
+
+    let expired = chain.int_a.generate_crl(
+        SerialNumber::from(0xFFFF),
+        Some(matching_idp()),
+        Some(NOT_BEFORE_SECS + 1),
+    );
+    assert_crls(
+        &chain,
+        [&wrong_key, &expired],
+        ExpirationPolicy::Enforce,
+        Err(webpki::Error::CrlExpired {
+            time: UnixTime::since_unix_epoch(Duration::from_secs(0x1FED_F00D)),
+            next_update: UnixTime::since_unix_epoch(Duration::from_secs(NOT_BEFORE_SECS + 1)),
+        }),
+    );
+}
+
+fn assert_crls<const N: usize>(
+    chain: &CertChain,
+    crls: [&CertificateRevocationListDer<'_>; N],
+    expiration: ExpirationPolicy,
+    expected_under_deny: Result<(), webpki::Error>,
+) {
+    #[cfg(feature = "alloc")]
+    {
+        let owned = crls.map(|der| OwnedCertRevocationList::from_der(der).unwrap().into());
+        assert_parsed_crls(chain, owned, expiration, expected_under_deny.clone());
+    }
+    let borrowed = crls.map(|der| BorrowedCertRevocationList::from_der(der).unwrap().into());
+    assert_parsed_crls(chain, borrowed, expiration, expected_under_deny);
+}
+
+fn assert_parsed_crls<const N: usize>(
+    chain: &CertChain,
+    crls: [CertRevocationList<'_>; N],
+    expiration: ExpirationPolicy,
+    expected_under_deny: Result<(), webpki::Error>,
+) {
+    let mut reversed = crls.each_ref();
+    reversed.reverse();
+    for crls in [crls.each_ref(), reversed] {
+        for policy in [UnknownStatusPolicy::Allow, UnknownStatusPolicy::Deny] {
+            let expected = match (&expected_under_deny, policy) {
+                (Err(webpki::Error::UnknownRevocationStatus), UnknownStatusPolicy::Allow) => Ok(()),
+                _ => expected_under_deny.clone(),
+            };
+            let options = RevocationOptionsBuilder::new(&crls)
+                .unwrap()
+                .with_depth(RevocationCheckDepth::EndEntity)
+                .with_status_policy(policy)
+                .with_expiration_policy(expiration)
+                .build();
+            assert_eq!(
+                check_cert(
+                    chain.ee_cert.der(),
+                    &chain.intermediates(),
+                    chain.root.der(),
+                    Some(options)
+                ),
+                expected,
+                "{policy:?}, {expiration:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1182,7 +1744,7 @@ fn ee_revoked_multi_dp_second_matches() {
     );
 
     assert_eq!(
-        check_custom_ee_revoked(
+        check_ee_revocation(
             &chain,
             &chain.ee_cert,
             chain.ee_serial.clone(),
@@ -1204,7 +1766,7 @@ fn ee_revoked_reasons_dp_then_valid_dp() {
     let (ee_cert, ee_serial) = chain.generate_ee_with_custom_crl_dps(dp_der);
 
     assert_eq!(
-        check_custom_ee_revoked(&chain, &ee_cert, ee_serial, matching_idp()),
+        check_ee_revocation(&chain, &ee_cert, ee_serial, matching_idp()),
         Err(webpki::Error::CertRevoked)
     );
 }
@@ -1218,7 +1780,7 @@ fn ee_revoked_indirect_dp_then_valid_dp() {
     let (ee_cert, ee_serial) = chain.generate_ee_with_custom_crl_dps(dp_der);
 
     assert_eq!(
-        check_custom_ee_revoked(&chain, &ee_cert, ee_serial, matching_idp()),
+        check_ee_revocation(&chain, &ee_cert, ee_serial, matching_idp()),
         Err(webpki::Error::CertRevoked)
     );
 }
@@ -1232,7 +1794,7 @@ fn ee_revoked_nofullname_dp_then_valid_dp() {
     let (ee_cert, ee_serial) = chain.generate_ee_with_custom_crl_dps(dp_der);
 
     assert_eq!(
-        check_custom_ee_revoked(&chain, &ee_cert, ee_serial, matching_idp()),
+        check_ee_revocation(&chain, &ee_cert, ee_serial, matching_idp()),
         Err(webpki::Error::CertRevoked)
     );
 }
@@ -1248,6 +1810,37 @@ fn ee_empty_dps_rejected() {
         webpki::EndEntityCert::try_from(ee_cert.der()).err(),
         Some(webpki::Error::MalformedExtensions)
     );
+}
+
+// A valid distribution point cannot hide a malformed point later in the certificate.
+//
+// Follow a valid URI point with an empty point or with empty or truncated names in fullName or
+// cRLIssuer. Each certificate must fail to parse.
+#[test]
+fn ee_malformed_crl_distribution_points_rejected() {
+    let chain = CertChain::no_key_usages("malformed_dps");
+    let valid_dp = build_uri_dp("http://example.com/valid.crl");
+    let mut truncated_names = der_tlv(Tag::Uri, b"http://example.com/other.crl");
+    truncated_names.push(Tag::Uri as u8);
+
+    let full_name = |names: &[u8]| {
+        let name = der_tlv(Tag::ContextConstructed0, names);
+        der_tlv(Tag::ContextConstructed0, &name)
+    };
+    for point in [
+        vec![],
+        full_name(&[]),
+        full_name(&truncated_names),
+        der_tlv(Tag::ContextConstructed2, &[]),
+        der_tlv(Tag::ContextConstructed2, &truncated_names),
+    ] {
+        let dps = build_crl_dps_extension(&[valid_dp.clone(), der_tlv(Tag::Sequence, &point)]);
+        let (ee, _) = chain.generate_ee_with_custom_crl_dps(dps);
+        assert_eq!(
+            webpki::EndEntityCert::try_from(ee.der()).err(),
+            Some(webpki::Error::MalformedExtensions)
+        );
+    }
 }
 
 struct CertChain {
@@ -1610,13 +2203,13 @@ fn ee_revoked_dp_idp_match_later_uri() {
 }
 
 /// Helper to run a revocation check with a custom EE cert and CRL IDP.
-fn check_custom_ee_revoked(
+fn check_ee_revocation(
     chain: &CertChain,
     ee_cert: &Certificate,
-    ee_serial: SerialNumber,
+    revoked_serial: SerialNumber,
     idp: CrlIssuingDistributionPoint,
 ) -> Result<(), webpki::Error> {
-    let ee_crl = chain.int_a.generate_crl(ee_serial, Some(idp), None);
+    let ee_crl = chain.int_a.generate_crl(revoked_serial, Some(idp), None);
     let crls = &[&CertRevocationList::Borrowed(
         BorrowedCertRevocationList::from_der(&ee_crl).unwrap(),
     )];
@@ -1635,8 +2228,7 @@ fn check_custom_ee_revoked(
 /// Build a DistributionPoint with a fullName containing a single URI general name.
 fn build_uri_dp(uri: &str) -> Vec<u8> {
     // uniformResourceIdentifier [6] IMPLICIT IA5String
-    let mut uri_name = Vec::new();
-    write_der_tlv(Tag::ContextPrimitive6, uri.as_bytes(), &mut uri_name);
+    let uri_name = der_tlv(Tag::Uri, uri.as_bytes());
     // fullName [0] IMPLICIT GeneralNames
     let mut full_name = Vec::new();
     write_der_tlv(Tag::ContextConstructed0, &uri_name, &mut full_name);
@@ -1650,8 +2242,7 @@ fn build_uri_dp(uri: &str) -> Vec<u8> {
 
 /// Build a DistributionPoint with a fullName URI and a reasons bit flag.
 fn build_reasons_dp(uri: &str) -> Vec<u8> {
-    let mut uri_name = Vec::new();
-    write_der_tlv(Tag::ContextPrimitive6, uri.as_bytes(), &mut uri_name);
+    let uri_name = der_tlv(Tag::Uri, uri.as_bytes());
     let mut full_name = Vec::new();
     write_der_tlv(Tag::ContextConstructed0, &uri_name, &mut full_name);
     let mut dp_content = Vec::new();
@@ -1667,50 +2258,34 @@ fn build_reasons_dp(uri: &str) -> Vec<u8> {
 
 /// Build a DistributionPoint with only a cRLIssuer (indirect CRL, no distributionPoint name).
 fn build_indirect_dp() -> Vec<u8> {
-    // directoryName [4] CONSTRUCTED { Name }
-    let mut attr = Vec::new();
-    write_der_tlv(
-        Tag::ObjectId,
-        oid_registry::OID_X509_COMMON_NAME.as_bytes(),
-        &mut attr,
-    ); // OID 2.5.4.3 (commonName)
-    write_der_tlv(Tag::Utf8String, b"indirect.example.com", &mut attr); // UTF8String
-    let mut attr_seq = Vec::new();
-    write_der_tlv(Tag::Sequence, &attr, &mut attr_seq); // SEQUENCE (AttributeTypeAndValue)
-    let mut attr_set = Vec::new();
-    write_der_tlv(Tag::Set, &attr_seq, &mut attr_set); // SET
-    let mut name = Vec::new();
-    write_der_tlv(Tag::Sequence, &attr_set, &mut name); // SEQUENCE (Name)
-    let mut dir_name = Vec::new();
-    write_der_tlv(Tag::ContextConstructed4, &name, &mut dir_name); // directoryName [4] CONSTRUCTED
+    let directory = build_directory_name("indirect.example.com");
     // cRLIssuer [2] IMPLICIT GeneralNames (replaces SEQUENCE tag)
-    let mut crl_issuer = Vec::new();
-    write_der_tlv(Tag::ContextConstructed2, &dir_name, &mut crl_issuer);
-    let mut result = Vec::new();
-    write_der_tlv(Tag::Sequence, &crl_issuer, &mut result);
-    result
+    let crl_issuer = der_tlv(Tag::ContextConstructed2, &directory);
+    der_tlv(Tag::Sequence, &crl_issuer)
 }
 
 /// Build a DistributionPoint with nameRelativeToCRLIssuer (no fullName).
 fn build_relative_name_dp() -> Vec<u8> {
-    let mut attr = Vec::new();
-    write_der_tlv(
-        Tag::ObjectId,
-        oid_registry::OID_X509_COMMON_NAME.as_bytes(),
-        &mut attr,
-    );
-    write_der_tlv(Tag::Utf8String, b"example.com", &mut attr);
-    let mut attr_seq = Vec::new();
-    write_der_tlv(Tag::Sequence, &attr, &mut attr_seq);
     // nameRelativeToCRLIssuer [1] IMPLICIT SET (replaces SET tag 0x31 with 0xA1)
-    let mut relative_name = Vec::new();
-    write_der_tlv(Tag::ContextConstructed1, &attr_seq, &mut relative_name);
+    let relative_name = der_tlv(
+        Tag::ContextConstructed1,
+        &common_name_attribute("example.com"),
+    );
     // distributionPoint [0] CONSTRUCTED
-    let mut dist_point = Vec::new();
-    write_der_tlv(Tag::ContextConstructed0, &relative_name, &mut dist_point);
-    let mut result = Vec::new();
-    write_der_tlv(Tag::Sequence, &dist_point, &mut result);
-    result
+    let dist_point = der_tlv(Tag::ContextConstructed0, &relative_name);
+    der_tlv(Tag::Sequence, &dist_point)
+}
+
+fn build_directory_name(common_name: &str) -> Vec<u8> {
+    let rdn = der_tlv(Tag::Set, &common_name_attribute(common_name));
+    let name = der_tlv(Tag::Sequence, &rdn);
+    der_tlv(Tag::DirectoryName, &name)
+}
+
+fn common_name_attribute(value: &str) -> Vec<u8> {
+    let mut attribute = der_tlv(Tag::ObjectId, oid_registry::OID_X509_COMMON_NAME.as_bytes());
+    write_der_tlv(Tag::Utf8String, value.as_bytes(), &mut attribute);
+    der_tlv(Tag::Sequence, &attribute)
 }
 
 /// Build a CRLDistributionPoints extension value (SEQUENCE OF DistributionPoint).
@@ -1737,6 +2312,12 @@ fn idp(uri: &str) -> CrlIssuingDistributionPoint {
     }
 }
 
+fn der_tlv(tag: Tag, value: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_der_tlv(tag, value, &mut buf);
+    buf
+}
+
 /// Encode a DER tag-length-value triple into `buf`.
 fn write_der_tlv(tag: Tag, value: &[u8], buf: &mut Vec<u8>) {
     buf.push(tag as u8);
@@ -1761,11 +2342,12 @@ enum Tag {
     Sequence = 0x30,
     Set = 0x31,
     ContextPrimitive1 = 0x80 | 1,
-    ContextPrimitive6 = 0x80 | 6,
+    DnsName = 0x80 | 2,
+    Uri = 0x80 | 6,
     ContextConstructed0 = 0x80 | 0x20,
     ContextConstructed1 = 0x80 | 0x20 | 1,
     ContextConstructed2 = 0x80 | 0x20 | 2,
-    ContextConstructed4 = 0x80 | 0x20 | 4,
+    DirectoryName = 0x80 | 0x20 | 4,
 }
 
 static RCGEN_SIGNATURE_ALG: &SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;

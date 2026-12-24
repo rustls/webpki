@@ -1,0 +1,62 @@
+SEQUENCE {
+  SEQUENCE {
+    INTEGER { 1 }
+    SEQUENCE {
+      # ecdsa-with-SHA256
+      OBJECT_IDENTIFIER { 1.2.840.10045.4.3.2 }
+    }
+    SEQUENCE {
+      SET {
+        SEQUENCE {
+          # commonName
+          OBJECT_IDENTIFIER { 2.5.4.3 }
+          UTF8String { "crl-distrib-point-test.example.com" }
+        }
+      }
+      SET {
+        SEQUENCE {
+          # organizationName
+          OBJECT_IDENTIFIER { 2.5.4.10 }
+          UTF8String { "empty_full_name" }
+        }
+      }
+    }
+    UTCTime { "861223015911Z" }
+    UTCTime { "861223020011Z" }
+    [0] {
+      SEQUENCE {
+        SEQUENCE {
+          # cRLNumber
+          OBJECT_IDENTIFIER { 2.5.29.20 }
+          OCTET_STRING {
+            INTEGER { `1d2d9506e176d64ca2c54300c83eb18fcb230690` }
+          }
+        }
+        SEQUENCE {
+          # issuingDistributionPoint
+          OBJECT_IDENTIFIER { 2.5.29.28 }
+          BOOLEAN { TRUE }
+          OCTET_STRING {
+            SEQUENCE {
+              [0] {
+                # fullName (GeneralNames) must contain at least one name.
+                [0] {}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  SEQUENCE {
+    # ecdsa-with-SHA256
+    OBJECT_IDENTIFIER { 1.2.840.10045.4.3.2 }
+  }
+  BIT_STRING {
+    `00`
+    SEQUENCE {
+      INTEGER { `50ef58777da95ee8979fe31c62e0e412d5af9929497b9f9367b52079c0f3ffeb` }
+      INTEGER { `008b1e40d171147bd955b32fb84d734597ded8de9490477304f9c186611373974b` }
+    }
+  }
+}

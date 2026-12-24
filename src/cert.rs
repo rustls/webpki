@@ -354,14 +354,8 @@ fn remember_cert_extension<'a>(
                     // signedCertificateTimestampList is an OCTET STRING
                     SignedCertificateTimestampList => der::expect_tag(value, Tag::OctetString),
 
-                    // CRLDistributionPoints is defined as a SEQUENCE SIZE (1..MAX).
-                    Standard(31) => {
-                        let dps = der::expect_tag(value, Tag::Sequence)?;
-                        if dps.is_empty() {
-                            return Err(Error::MalformedExtensions);
-                        }
-                        Ok(dps)
-                    }
+                    Standard(31) => CrlDistributionPoint::parse_sequence(value)
+                        .map_err(|_| Error::MalformedExtensions),
 
                     // All other remembered certificate extensions are wrapped in a Sequence.
                     _ => der::expect_tag(value, Tag::Sequence),
@@ -389,6 +383,32 @@ pub(crate) struct CrlDistributionPoint<'a> {
 }
 
 impl<'a> CrlDistributionPoint<'a> {
+    fn parse_sequence(reader: &mut untrusted::Reader<'a>) -> Result<untrusted::Input<'a>, Error> {
+        fn read_general_names<'a>(
+            mut names: DerIterator<'a, GeneralName<'a>>,
+        ) -> Result<(), Error> {
+            // GeneralNames is a SEQUENCE SIZE (1..MAX).
+            names.next().ok_or(Error::MalformedExtensions)??;
+            names.try_for_each(|name| name.map(|_| ()))
+        }
+
+        let points = der::expect_tag(reader, Tag::Sequence)?;
+        if points.is_empty() {
+            return Err(Error::MalformedExtensions);
+        }
+
+        for point in DerIterator::<Self>::new(points) {
+            let point = point?;
+            if let Some(DistributionPointName::FullName(names)) = point.names()? {
+                read_general_names(names)?;
+            }
+            if let Some(issuer) = point.crl_issuer {
+                read_general_names(DerIterator::new(issuer))?;
+            }
+        }
+        Ok(points)
+    }
+
     /// Return the distribution point names (if any).
     pub(crate) fn names(&self) -> Result<Option<DistributionPointName<'a>>, Error> {
         untrusted::read_all_optional(
@@ -632,40 +652,32 @@ mod tests {
         assert!(crl_distribution_point.reasons.is_none());
     }
 
+    // A distribution point with an unknown field makes the certificate malformed.
+    //
+    // The fixture adds an unknown field after a valid URI distribution point name.
     #[test]
-    #[cfg(feature = "alloc")]
-    fn test_crl_distribution_point_bad_der() {
+    fn test_crl_distribution_point_unknown_field() {
         // Created w/
         //   ascii2der -i tests/crl_distrib_point/unknown_tag.der.txt -o tests/crl_distrib_point/unknown_tag.der
         let der = include_bytes!("../tests/crl_distrib_point/unknown_tag.der");
-        let cert =
-            Cert::from_der(untrusted::Input::from(der)).expect("failed to parse certificate");
-
-        // We expect there to be a distribution point extension, but parsing it should fail
-        // due to the unknown tag in the SEQUENCE.
-        let result = cert
-            .crl_distribution_points()
-            .expect("missing distribution points extension")
-            .collect::<Result<Vec<_>, Error>>();
-        assert!(matches!(result, Err(Error::BadDer)));
+        assert!(matches!(
+            Cert::from_der(untrusted::Input::from(der)),
+            Err(Error::MalformedExtensions)
+        ));
     }
 
+    // A distribution point cannot consist solely of reason flags.
+    //
+    // The fixture omits both the distributionPoint and cRLIssuer fields.
     #[test]
-    #[cfg(feature = "alloc")]
     fn test_crl_distribution_point_only_reasons() {
         // Created w/
         //   ascii2der -i tests/crl_distrib_point/only_reasons.der.txt -o tests/crl_distrib_point/only_reasons.der
         let der = include_bytes!("../tests/crl_distrib_point/only_reasons.der");
-        let cert =
-            Cert::from_der(untrusted::Input::from(der)).expect("failed to parse certificate");
-
-        // We expect there to be a distribution point extension, but parsing it should fail
-        // because no distribution points or cRLIssuer are set in the SEQUENCE, just reason codes.
-        let result = cert
-            .crl_distribution_points()
-            .expect("missing distribution points extension")
-            .collect::<Result<Vec<_>, Error>>();
-        assert!(matches!(result, Err(Error::MalformedExtensions)));
+        assert!(matches!(
+            Cert::from_der(untrusted::Input::from(der)),
+            Err(Error::MalformedExtensions)
+        ));
     }
 
     #[test]
@@ -704,31 +716,18 @@ mod tests {
         ));
     }
 
+    // Certificate parsing must reject an unknown DistributionPointName tag.
+    //
+    // The distributionPoint field in this fixture contains an unrecognized name choice.
     #[test]
-    #[cfg(feature = "alloc")]
     fn test_crl_distribution_point_unknown_name_tag() {
         // Created w/
         //   ascii2der -i tests/crl_distrib_point/unknown_dp_name_tag.der.txt > tests/crl_distrib_point/unknown_dp_name_tag.der
         let der = include_bytes!("../tests/crl_distrib_point/unknown_dp_name_tag.der");
-        let cert =
-            Cert::from_der(untrusted::Input::from(der)).expect("failed to parse certificate");
-
-        // We expect to be able to parse the intermediate certificate's CRL distribution points.
-        let crl_distribution_points = cert
-            .crl_distribution_points()
-            .expect("missing distribution points extension")
-            .collect::<Result<Vec<_>, Error>>()
-            .expect("failed to parse distribution points");
-
-        // There should be one distribution point present.
-        assert_eq!(crl_distribution_points.len(), 1);
-        let crl_distribution_point = crl_distribution_points
-            .first()
-            .expect("missing distribution point");
-
-        // Parsing the distribution point names should fail due to the unknown name tag.
-        let result = crl_distribution_point.names();
-        assert!(matches!(result, Err(Error::BadDer)))
+        assert!(matches!(
+            Cert::from_der(untrusted::Input::from(der)),
+            Err(Error::MalformedExtensions)
+        ));
     }
 
     #[test]

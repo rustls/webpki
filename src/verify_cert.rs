@@ -1138,6 +1138,92 @@ mod tests {
         ));
     }
 
+    // Path retries and applicable CRL scopes share one signature budget.
+    //
+    // Try a trust anchor with the wrong key before the correct one. Allow just enough checks for
+    // the leaf and both CRLs, then remove one to verify that exhaustion stops the path build.
+    #[test]
+    fn distinct_scopes_share_signature_budget_across_paths() {
+        use rcgen::{
+            CertificateRevocationListParams, CrlDistributionPoint, CrlIssuingDistributionPoint,
+        };
+
+        use crate::crl::{
+            BorrowedCertRevocationList, RevocationOptionsBuilder, UnknownStatusPolicy,
+        };
+
+        let other = make_issuer("Same subject");
+        let issuer = make_issuer("Same subject");
+        let dp = CrlDistributionPoint {
+            uris: vec!["http://example.com/partition.crl".into()],
+        };
+        let mut params = test_utils::end_entity_params(vec![]);
+        params.crl_distribution_points.push(dp.clone());
+        let key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let leaf = params.signed_by(&key, &issuer).unwrap();
+        let leaf = EndEntityCert::try_from(leaf.der()).unwrap();
+        let anchors = [&other, &issuer].map(|ca| anchor_from_trusted_cert(ca.der()).unwrap());
+
+        let crls = [
+            None,
+            Some(CrlIssuingDistributionPoint {
+                distribution_point: dp,
+                scope: None,
+            }),
+        ]
+        .map(|issuing_distribution_point| {
+            CertificateRevocationListParams {
+                this_update: rcgen::date_time_ymd(1980, 1, 1),
+                next_update: rcgen::date_time_ymd(2000, 1, 1),
+                crl_number: 1u64.into(),
+                issuing_distribution_point,
+                key_identifier_method: rcgen::KeyIdMethod::Sha256,
+                revoked_certs: vec![],
+            }
+            .signed_by(&issuer)
+            .unwrap()
+        });
+        let crls = crls.each_ref().map(|crl| {
+            BorrowedCertRevocationList::from_der(crl.der())
+                .unwrap()
+                .into()
+        });
+        let crls = crls.each_ref();
+        let time = UnixTime::since_unix_epoch(Duration::from_secs(0x1fed_f00d));
+        for policy in [UnknownStatusPolicy::Allow, UnknownStatusPolicy::Deny] {
+            let options = RevocationOptionsBuilder::new(&crls)
+                .unwrap()
+                .with_status_policy(policy)
+                .build();
+            let builder = PathBuilder::new(
+                &[],
+                Some(options),
+                &ExtendedKeyUsage::SERVER_AUTH,
+                rustls_aws_lc_rs::ALL_VERIFICATION_ALGS,
+                &anchors,
+            );
+            // The first key fails the leaf signature. The second verifies the leaf and both CRLs.
+            for (signatures, expected) in [
+                (4, Ok(())),
+                (
+                    3,
+                    Err(ControlFlow::Break(Error::MaximumSignatureChecksExceeded)),
+                ),
+            ] {
+                let mut budget = Budget {
+                    signatures,
+                    ..Budget::default()
+                };
+                assert_eq!(
+                    builder
+                        .build_chain_inner(&mut PartialPath::new(&leaf), time, 0, &mut budget)
+                        .map(|_| ()),
+                    expected,
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_too_many_path_calls() {
         assert!(matches!(
