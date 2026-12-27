@@ -1853,7 +1853,9 @@ mod tests {
         empty_root_params.distinguished_name = rcgen::DistinguishedName::new();
         let empty_root_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
         let empty_root = CertifiedIssuer::self_signed(empty_root_params, empty_root_key).unwrap();
-        let empty_root_anchors = [anchor_from_trusted_cert(empty_root.der()).unwrap()];
+        // `anchor_from_trusted_cert()` rejects an empty subject, so build the trust anchor directly.
+        let empty_root_cert = Cert::from_der(untrusted::Input::from(empty_root.der())).unwrap();
+        let empty_root_anchors = [TrustAnchor::from(empty_root_cert)];
         let ee_under_empty_root = make_end_entity(&empty_root);
         let ee_under_empty_root_cert =
             EndEntityCert::try_from(ee_under_empty_root.cert.der()).unwrap();
