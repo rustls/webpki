@@ -124,11 +124,6 @@
     "actual": "SUCCESS",
     "reason": "webpki does not check validity period of trust anchors"
   },
-  "rfc5280::ca-empty-subject": {
-    "expected": "FAILURE",
-    "actual": "SUCCESS",
-    "reason": "webpki does not enforce RFC 5280 requirement that CA subjects be non-empty"
-  },
   "rfc5280::unknown-critical-extension-root": {
     "expected": "FAILURE",
     "actual": "SUCCESS",
