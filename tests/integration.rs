@@ -279,6 +279,30 @@ fn invalid_subject_alt_names() {
 }
 
 #[test]
+fn critical_subject_alt_name_must_be_valid_general_names() {
+    for der in [
+        &include_bytes!("misc/critical_san_empty.der")[..],
+        &include_bytes!("misc/critical_san_tag9.der")[..],
+        &include_bytes!("misc/critical_san_octet_string_rfc822.der")[..],
+        &include_bytes!("misc/critical_san_octet_string_utf8.der")[..],
+    ] {
+        let der = CertificateDer::from(der);
+        assert!(matches!(
+            webpki::EndEntityCert::try_from(&der),
+            Err(webpki::Error::BadDer)
+        ));
+    }
+
+    for der in [
+        &include_bytes!("misc/critical_san_one_dns_name.der")[..],
+        &include_bytes!("misc/critical_san_other_name.der")[..],
+    ] {
+        let der = CertificateDer::from(der);
+        assert!(webpki::EndEntityCert::try_from(&der).is_ok());
+    }
+}
+
+#[test]
 fn wildcard_subject_alternative_names() {
     expect_cert_dns_names(
         // same as netflix ee certificate, but with the last name in the list

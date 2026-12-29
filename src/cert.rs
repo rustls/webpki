@@ -317,6 +317,7 @@ fn remember_cert_extension<'a>(
     use ExtensionOid::*;
 
     remember_extension(extension, ext_policy, |id| {
+        let critical = extension.critical;
         let out = match id {
             // id-ce-keyUsage 2.5.29.15.
             Standard(15) => &mut cert.key_usage,
@@ -354,6 +355,17 @@ fn remember_cert_extension<'a>(
                     // signedCertificateTimestampList is an OCTET STRING
                     SignedCertificateTimestampList => der::expect_tag(value, Tag::OctetString),
 
+                    // subjectAltName is defined as a SEQUENCE SIZE (1..MAX) OF GeneralName.
+                    // Validate critical instances eagerly, since a critical extension containing
+                    // information that cannot be processed must be rejected.
+                    Standard(17) => {
+                        let names = der::expect_tag(value, Tag::Sequence)?;
+                        if critical {
+                            validate_general_names(names)?;
+                        }
+                        Ok(names)
+                    }
+
                     // CRLDistributionPoints is defined as a SEQUENCE SIZE (1..MAX).
                     Standard(31) => {
                         let dps = der::expect_tag(value, Tag::Sequence)?;
@@ -369,6 +381,19 @@ fn remember_cert_extension<'a>(
             )
         })
     })
+}
+
+fn validate_general_names(names: untrusted::Input<'_>) -> Result<(), Error> {
+    // GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+    if names.is_empty() {
+        return Err(Error::BadDer);
+    }
+
+    let mut reader = untrusted::Reader::new(names);
+    while !reader.at_end() {
+        GeneralName::from_der(&mut reader)?;
+    }
+    Ok(())
 }
 
 /// A certificate revocation list (CRL) distribution point, describing a source of
