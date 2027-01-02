@@ -77,10 +77,54 @@ pub(crate) fn check_name_constraints(
         if let Some(Err(err)) = result {
             return Err(err);
         }
+
+        if path.cert.subject_alt_name.is_none() && subject_has_email_address(path.cert.subject)? {
+            let result = check_presented_id_conforms_to_constraints(
+                GeneralName::Unsupported(RFC822_NAME_ID),
+                permitted_subtrees,
+                excluded_subtrees,
+                budget,
+            );
+
+            if let Some(Err(err)) = result {
+                return Err(err);
+            }
+        }
     }
 
     Ok(())
 }
+
+fn subject_has_email_address(subject: untrusted::Input<'_>) -> Result<bool, Error> {
+    let mut rdns = untrusted::Reader::new(subject);
+    while !rdns.at_end() {
+        let rdn = der::expect_tag(&mut rdns, der::Tag::Set)?;
+        let mut atvs = untrusted::Reader::new(rdn);
+        if atvs.at_end() {
+            return Err(Error::BadDer);
+        }
+        while !atvs.at_end() {
+            let atv = der::expect_tag(&mut atvs, der::Tag::Sequence)?;
+            let mut fields = untrusted::Reader::new(atv);
+            let oid = der::expect_tag(&mut fields, der::Tag::OID)?;
+            let _value = der::read_tag_and_get_value(&mut fields)?;
+            if !fields.at_end() {
+                return Err(Error::BadDer);
+            }
+            if oid.as_slice_less_safe() == EMAIL_ADDRESS_OID {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+// RFC 5280 / PKCS#9 emailAddress OID: 1.2.840.113549.1.9.1
+const EMAIL_ADDRESS_OID: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01];
+
+// GeneralName tag identifier for rfc822Name ([1] IMPLICIT IA5String)
+const RFC822_NAME_ID: u8 = 1;
 
 fn check_presented_id_conforms_to_constraints(
     name: GeneralName<'_>,
