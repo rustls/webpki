@@ -480,6 +480,18 @@ fn check_issuer_independent_properties(
     // though it would be kind of nice to ensure that a KeyUsage without
     // the keyEncipherment bit could not be used for RSA key exchange.
 
+    // RFC 5280 section 4.1.2.4: "The issuer field MUST contain a non-empty distinguished name (DN)."
+    if cert.issuer.is_empty() {
+        return Err(Error::BadDer);
+    }
+
+    // RFC 5280 section 4.1.2.6: "If the subject is a CA (e.g., the basic constraints extension,
+    // as discussed in Section 4.2.1.9, is present and the value of cA is TRUE), then the subject
+    // field MUST be populated with a non-empty distinguished name..."
+    if role == Role::Issuer && cert.subject.is_empty() {
+        return Err(Error::BadDer);
+    }
+
     cert.validity
         .read_all(Error::BadDer, |value| check_validity(value, time))?;
     untrusted::read_all_optional(cert.basic_constraints, Error::BadDer, |value| {
@@ -1791,6 +1803,122 @@ mod tests {
         assert_eq!(check(30, 90), days_from_now(30));
         // Expires exactly at the verification time.
         assert_eq!(check(30, 0), days_from_now(0));
+    }
+
+    #[test]
+    fn empty_issuer_and_ca_subject_rejected() {
+        let root_params = issuer_params("Root");
+        let root_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let root = CertifiedIssuer::self_signed(root_params, root_key).unwrap();
+        let root_anchors = [anchor_from_trusted_cert(root.der()).unwrap()];
+
+        // Intermediate CA with an empty subject DN (SEQUENCE {}) and leaf issued by it
+        // (so the leaf has an empty issuer DN).
+        let mut empty_subject_int_params = issuer_params("");
+        empty_subject_int_params.distinguished_name = rcgen::DistinguishedName::new();
+        let empty_subject_int_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let empty_subject_int_cert = empty_subject_int_params
+            .signed_by(&empty_subject_int_key, &root)
+            .unwrap();
+        let parsed_int =
+            Cert::from_der(untrusted::Input::from(empty_subject_int_cert.der())).unwrap();
+        assert!(parsed_int.subject().is_empty());
+
+        let empty_subject_int = Issuer::new(empty_subject_int_params, empty_subject_int_key);
+        let ee_empty_issuer = make_end_entity(&empty_subject_int);
+        let ee_empty_issuer_cert = EndEntityCert::try_from(ee_empty_issuer.cert.der()).unwrap();
+        assert!(ee_empty_issuer_cert.issuer().is_empty());
+
+        // 1. Leaf with empty issuer DN chaining through intermediate CA with empty subject DN.
+        assert_eq!(
+            verify_chain(
+                &root_anchors,
+                &[empty_subject_int_cert.der().clone()],
+                &ee_empty_issuer_cert,
+                None,
+                None,
+            )
+            .map(|_| ()),
+            Err(ControlFlow::Continue(Error::BadDer)),
+        );
+
+        // 2. Leaf with empty issuer DN with no intermediates supplied.
+        assert_eq!(
+            verify_chain(&root_anchors, &[], &ee_empty_issuer_cert, None, None).map(|_| ()),
+            Err(ControlFlow::Continue(Error::BadDer)),
+        );
+
+        // 3. Trust anchor with empty subject DN signing a leaf with empty issuer DN.
+        let mut empty_root_params = issuer_params("");
+        empty_root_params.distinguished_name = rcgen::DistinguishedName::new();
+        let empty_root_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let empty_root = CertifiedIssuer::self_signed(empty_root_params, empty_root_key).unwrap();
+        // `anchor_from_trusted_cert()` rejects an empty subject, so build the trust anchor directly.
+        let empty_root_cert = Cert::from_der(untrusted::Input::from(empty_root.der())).unwrap();
+        let empty_root_anchors = [TrustAnchor::from(empty_root_cert)];
+        let ee_under_empty_root = make_end_entity(&empty_root);
+        let ee_under_empty_root_cert =
+            EndEntityCert::try_from(ee_under_empty_root.cert.der()).unwrap();
+        assert!(ee_under_empty_root_cert.issuer().is_empty());
+        assert_eq!(
+            verify_chain(
+                &empty_root_anchors,
+                &[],
+                &ee_under_empty_root_cert,
+                None,
+                None,
+            )
+            .map(|_| ()),
+            Err(ControlFlow::Continue(Error::BadDer)),
+        );
+
+        // 4. Intermediate CA with empty issuer DN (under empty-subject trust anchor)
+        // issuing a leaf with a valid non-empty issuer DN.
+        let int_empty_issuer_params = issuer_params("Intermediate");
+        let int_empty_issuer_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let int_empty_issuer_cert = int_empty_issuer_params
+            .signed_by(&int_empty_issuer_key, &empty_root)
+            .unwrap();
+        let int_empty_issuer = Issuer::new(int_empty_issuer_params, int_empty_issuer_key);
+        let ee_valid_issuer = make_end_entity(&int_empty_issuer);
+        let ee_valid_issuer_cert = EndEntityCert::try_from(ee_valid_issuer.cert.der()).unwrap();
+        assert!(!ee_valid_issuer_cert.issuer().is_empty());
+        assert_eq!(
+            verify_chain(
+                &empty_root_anchors,
+                &[int_empty_issuer_cert.der().clone()],
+                &ee_valid_issuer_cert,
+                None,
+                None,
+            )
+            .map(|_| ()),
+            Err(ControlFlow::Continue(Error::BadDer)),
+        );
+
+        // 5. Intermediate CA with empty subject DN directly fails issuer property checks.
+        let time = UnixTime::since_unix_epoch(Duration::from_secs(0x1fed_f00d));
+        assert_eq!(
+            check_issuer_independent_properties(
+                &parsed_int,
+                time,
+                Role::Issuer,
+                0,
+                &ExtendedKeyUsage::SERVER_AUTH,
+            ),
+            Err(Error::BadDer),
+        );
+
+        // 6. End-entity certificate with an empty subject DN and non-empty issuer DN is allowed.
+        let mut ee_empty_subject_params = test_utils::end_entity_params(vec!["example.com".into()]);
+        ee_empty_subject_params.distinguished_name = rcgen::DistinguishedName::new();
+        let ee_empty_subject_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let ee_empty_subject = ee_empty_subject_params
+            .signed_by(&ee_empty_subject_key, &root)
+            .unwrap();
+        let ee_empty_subject_cert = EndEntityCert::try_from(ee_empty_subject.der()).unwrap();
+        assert!(ee_empty_subject_cert.subject().is_empty());
+        assert!(!ee_empty_subject_cert.issuer().is_empty());
+        assert!(verify_chain(&root_anchors, &[], &ee_empty_subject_cert, None, None).is_ok());
     }
 
     #[expect(clippy::type_complexity)]

@@ -13,6 +13,9 @@ use crate::error::{DerTypeId, Error};
 /// the subject name, public key, and name constraints in the certificate, for example your
 /// operating system's trust store.
 ///
+/// A certificate with an empty subject name is rejected with [`Error::BadDer`], because
+/// [RFC 5280 4.1.2.6] requires the subject of a CA to be non-empty.
+///
 /// No additional checks on the content of the certificate, including whether it is self-signed,
 /// or has a basic constraints extension indicating the `cA` boolean is true, will be performed.
 /// [RFC 5280 6.2] notes:
@@ -24,6 +27,7 @@ use crate::error::{DerTypeId, Error};
 /// end-entity certificate as a `TrustAnchor` in an effort to validate the same end-entity
 /// certificate during path building. Webpki has no support for self-signed certificates.
 ///
+/// [RFC 5280 4.1.2.6]: <https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6>
 /// [RFC 5280 6.1.1]: <https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.1>
 /// [RFC 5280 6.2]: <https://www.rfc-editor.org/rfc/rfc5280#section-6.2>
 pub fn anchor_from_trusted_cert<'a>(
@@ -36,13 +40,20 @@ pub fn anchor_from_trusted_cert<'a>(
     // certificate using a special parser for v1 certificates. Notably, that
     // parser doesn't allow extensions, so there's no need to worry about
     // embedded name constraints in a v1 certificate.
-    match Cert::for_trust_anchor(cert_der) {
-        Ok(cert) => Ok(TrustAnchor::from(cert)),
+    let anchor = match Cert::for_trust_anchor(cert_der) {
+        Ok(cert) => TrustAnchor::from(cert),
         Err(Error::UnsupportedCertVersion) => {
-            extract_trust_anchor_from_v1_cert_der(cert_der).or(Err(Error::BadDer))
+            extract_trust_anchor_from_v1_cert_der(cert_der).or(Err(Error::BadDer))?
         }
-        Err(err) => Err(err),
+        Err(err) => return Err(err),
+    };
+
+    // RFC 5280 section 4.1.2.6 requires the subject of a CA to be a non-empty distinguished name.
+    if anchor.subject.is_empty() {
+        return Err(Error::BadDer);
     }
+
+    Ok(anchor)
 }
 
 /// Reconstitutes the given trust anchor's SubjectPublicKeyInfo.
@@ -112,7 +123,7 @@ fn skip(input: &mut untrusted::Reader<'_>, tag: der::Tag) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use rcgen::{CertificateParams, CustomExtension, KeyPair};
+    use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
 
     use super::*;
 
@@ -134,6 +145,60 @@ mod tests {
         anchor_from_trusted_cert(&der).expect(
             "critical id-ce extension with unknown OID should be ignored for trust anchors",
         );
+    }
+
+    #[test]
+    fn anchor_with_empty_subject_rejected() {
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+
+        assert_eq!(
+            anchor_from_trusted_cert(cert.der()).map(|_| ()),
+            Err(Error::BadDer),
+        );
+    }
+
+    #[test]
+    fn v1_anchor_with_empty_subject_rejected() {
+        // Outside of the subject this is the smallest input the v1 parser accepts: it skips over
+        // the other fields without looking at their contents.
+        const V1_EMPTY_SUBJECT: &[u8] = &[
+            0x30, 0x14, // Certificate
+            0x30, 0x0d, // TBSCertificate, without a version
+            0x02, 0x01, 0x01, // serialNumber
+            0x30, 0x00, // signature
+            0x30, 0x00, // issuer
+            0x30, 0x00, // validity
+            0x30, 0x00, // subject
+            0x30, 0x00, // subjectPublicKeyInfo
+            0x30, 0x00, // signatureAlgorithm
+            0x03, 0x01, 0x00, // signatureValue
+        ];
+
+        // The same certificate, with a subject containing a single (empty) RDN.
+        const V1_NON_EMPTY_SUBJECT: &[u8] = &[
+            0x30, 0x16, // Certificate
+            0x30, 0x0f, // TBSCertificate, without a version
+            0x02, 0x01, 0x01, // serialNumber
+            0x30, 0x00, // signature
+            0x30, 0x00, // issuer
+            0x30, 0x00, // validity
+            0x30, 0x02, 0x31, 0x00, // subject
+            0x30, 0x00, // subjectPublicKeyInfo
+            0x30, 0x00, // signatureAlgorithm
+            0x03, 0x01, 0x00, // signatureValue
+        ];
+
+        assert_eq!(
+            anchor_from_trusted_cert(&CertificateDer::from(V1_EMPTY_SUBJECT)).map(|_| ()),
+            Err(Error::BadDer),
+        );
+
+        let der = CertificateDer::from(V1_NON_EMPTY_SUBJECT);
+        let anchor = anchor_from_trusted_cert(&der).unwrap();
+        assert_eq!(anchor.subject.as_ref(), &[0x31, 0x00]);
     }
 
     fn cert_with_critical_extension(oid: &[u64]) -> CertificateDer<'static> {
