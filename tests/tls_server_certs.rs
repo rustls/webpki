@@ -232,14 +232,54 @@ fn disallow_dns_san_and_allow_subject_common_name() {
 }
 
 #[test]
-fn we_incorrectly_ignore_name_constraints_on_name_in_subject() {
+fn reject_excluded_rfc822_name_constraint_on_email_in_subject() {
     let issuer = make_issuer(Some(NameConstraints {
         permitted_subtrees: vec![],
         excluded_subtrees: vec![GeneralSubtree::Rfc822Name("example.com".to_string())],
     }));
     let ee = generate_cert_with_names(None, Some("test@example.com"), vec![], &issuer);
-    // webpki incorrectly ignores name constraints on email addresses in the subject DN
-    // The email in subject should be checked against constraints, but it isn't
+    assert_eq!(
+        check_cert(ee.der(), issuer.der(), &[], &[], &[]),
+        Err(webpki::Error::NameConstraintViolation)
+    );
+}
+
+#[test]
+fn reject_permitted_rfc822_name_constraint_on_email_in_subject() {
+    let issuer = make_issuer(Some(NameConstraints {
+        permitted_subtrees: vec![GeneralSubtree::Rfc822Name("example.com".to_string())],
+        excluded_subtrees: vec![],
+    }));
+    // webpki fails closed on unimplemented rfc822Name constraints even when the email matches.
+    let ee = generate_cert_with_names(None, Some("test@example.com"), vec![], &issuer);
+    assert_eq!(
+        check_cert(ee.der(), issuer.der(), &[], &[], &[]),
+        Err(webpki::Error::NameConstraintViolation)
+    );
+}
+
+#[test]
+fn ignore_subject_email_when_san_is_present() {
+    let issuer = make_issuer(Some(NameConstraints {
+        permitted_subtrees: vec![GeneralSubtree::Rfc822Name("example.com".to_string())],
+        excluded_subtrees: vec![],
+    }));
+    let ee = generate_cert_with_names(
+        None,
+        Some("test@example.com"),
+        vec![SanType::DnsName("example.com".try_into().unwrap())],
+        &issuer,
+    );
+    assert_eq!(check_cert(ee.der(), issuer.der(), &[], &[], &[]), Ok(()));
+}
+
+#[test]
+fn ignore_rfc822_name_constraint_when_no_email_in_subject() {
+    let issuer = make_issuer(Some(NameConstraints {
+        permitted_subtrees: vec![GeneralSubtree::Rfc822Name("example.com".to_string())],
+        excluded_subtrees: vec![],
+    }));
+    let ee = generate_cert_with_names(Some("example.com"), None, vec![], &issuer);
     assert_eq!(check_cert(ee.der(), issuer.der(), &[], &[], &[]), Ok(()));
 }
 
